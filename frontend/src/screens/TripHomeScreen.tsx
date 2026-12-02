@@ -19,7 +19,7 @@ export const TripHomeScreen: React.FC = () => {
   const [activeSlot, setActiveSlot] = useState<ItineraryItem | null>(null)
   const [isVoteOpen, setIsVoteOpen] = useState(false)
   const [isProposeOpen, setIsProposeOpen] = useState(false)
-  const [selectedDayTab, setSelectedDayTab] = useState<'Day 1: Arrival' | 'Day 2: Beach' | 'Day 3: Explore' | 'Requests'>('Day 1: Arrival')
+  const [selectedDayTab, setSelectedDayTab] = useState<number | 'Requests'>(1)
   const [pendingRequests, setPendingRequests] = useState<any[]>([])
 
   const [isEditingTitle, setIsEditingTitle] = useState(false)
@@ -41,13 +41,41 @@ export const TripHomeScreen: React.FC = () => {
     }
   }
 
-  const getCurrentDayItems = (): ItineraryItem[] => {
-    let dayIdx = 1
-    if (selectedDayTab.includes('Day 2')) dayIdx = 2
-    if (selectedDayTab.includes('Day 3')) dayIdx = 3
+  const allItems: ItineraryItem[] = (trip?.itinerary?.items || trip?.items || []) as any[]
 
-    const realItems: ItineraryItem[] = (trip?.itinerary?.items || trip?.items || []) as any[]
-    return realItems.filter((item: any) => item.dayIndex === dayIdx)
+  const dayNumbers: number[] = React.useMemo(() => {
+    let dayCount = 3
+    if (trip?.startDate && trip?.endDate) {
+      const [sY, sM, sD] = trip.startDate.split('-').map(Number)
+      const [eY, eM, eD] = trip.endDate.split('-').map(Number)
+      if (sY && sM && sD && eY && eM && eD) {
+        const diff = Math.round((Date.UTC(eY, eM - 1, eD) - Date.UTC(sY, sM - 1, sD)) / (1000 * 3600 * 24)) + 1
+        dayCount = Math.max(1, Math.min(30, diff))
+      }
+    }
+    const maxItemDay = allItems.reduce((mx, item: any) => Math.max(mx, item.dayIndex || 1), 1)
+    const finalCount = Math.max(dayCount, maxItemDay)
+    return Array.from({ length: finalCount }, (_, i) => i + 1)
+  }, [trip?.startDate, trip?.endDate, allItems])
+
+  const getCurrentDayItems = (): ItineraryItem[] => {
+    const dayIdx = typeof selectedDayTab === 'number' ? selectedDayTab : 1
+    return allItems
+      .filter((item: any) => item.dayIndex === dayIdx)
+      .sort((a: any, b: any) => (a.sortOrder || 0) - (b.sortOrder || 0))
+  }
+
+  const formatSlotTime = (slot: any): string => {
+    const extractHHMM = (v?: string | null) => {
+      if (!v) return ''
+      const m = String(v).match(/(\d{2}:\d{2})/)
+      return m ? m[1] : ''
+    }
+    const s = extractHHMM(slot.startsAt)
+    const e = extractHHMM(slot.endsAt)
+    if (s && e) return `${s}–${e}`
+    if (s) return s
+    return slot.timeSlot || '09:00'
   }
 
   const loadRequests = async () => {
@@ -197,36 +225,49 @@ export const TripHomeScreen: React.FC = () => {
         </div>
 
         {/* Day Tabs + Admin Requests Tab */}
-        <div className="flex items-center justify-center gap-3 border-b border-slate-light pb-2">
-          {(['Day 1: Arrival', 'Day 2: Beach', 'Day 3: Explore'] as const).map((day) => (
-            <button
-              key={day}
-              type="button"
-              onClick={() => setSelectedDayTab(day)}
-              className={`px-4 py-2 font-mono text-xs font-semibold rounded-[8px] transition-all ${selectedDayTab === day
-                  ? 'bg-route text-card shadow-xs'
-                  : 'text-slate hover:text-ink hover:bg-slate-light/20'
-                }`}
-            >
-              {day}
-            </button>
-          ))}
+        <div className="flex items-center justify-between gap-3 border-b border-slate-light pb-2">
+          <div className="flex items-center gap-2 overflow-x-auto flex-1 py-0.5">
+            {dayNumbers.map((dayNum) => (
+              <button
+                key={dayNum}
+                type="button"
+                onClick={() => setSelectedDayTab(dayNum)}
+                className={`px-4 py-2 font-mono text-xs font-semibold rounded-[8px] transition-all shrink-0 ${selectedDayTab === dayNum
+                    ? 'bg-route text-card shadow-xs'
+                    : 'text-slate hover:text-ink hover:bg-slate-light/20'
+                  }`}
+              >
+                Day {dayNum}
+              </button>
+            ))}
 
-          {currentMode === 'Mode A' && pendingRequests.length > 0 && (
-            <button
-              type="button"
-              onClick={() => setSelectedDayTab('Requests')}
-              className={`px-4 py-2 font-mono text-xs font-semibold rounded-[8px] transition-all flex items-center gap-1.5 ${selectedDayTab === 'Requests'
-                  ? 'bg-amber-600 text-white shadow-xs'
-                  : 'bg-amber-100 text-amber-900 hover:bg-amber-200'
-                }`}
+            {currentMode === 'Mode A' && pendingRequests.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setSelectedDayTab('Requests')}
+                className={`px-4 py-2 font-mono text-xs font-semibold rounded-[8px] transition-all flex items-center gap-1.5 shrink-0 ${selectedDayTab === 'Requests'
+                    ? 'bg-amber-600 text-white shadow-xs'
+                    : 'bg-amber-100 text-amber-900 hover:bg-amber-200'
+                  }`}
+              >
+                <Users className="w-3.5 h-3.5" />
+                <span>Requests</span>
+                <span className="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-amber-700 text-white">
+                  {pendingRequests.length}
+                </span>
+              </button>
+            )}
+          </div>
+
+          {canEdit && (
+            <Button
+              variant="secondary"
+              onClick={() => navigate(`/create-trip?trpId=${trpId}`)}
+              className="text-xs py-1.5 px-3 shrink-0 flex items-center gap-1.5"
             >
-              <Users className="w-3.5 h-3.5" />
-              <span>Requests</span>
-              <span className="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-amber-700 text-white">
-                {pendingRequests.length}
-              </span>
-            </button>
+              <Edit3 className="w-3.5 h-3.5" />
+              <span>Edit Plan</span>
+            </Button>
           )}
         </div>
 
@@ -312,8 +353,8 @@ export const TripHomeScreen: React.FC = () => {
                 return (
                   <div key={slot.itmId} className="relative flex items-start gap-6 group">
                     {/* Time Indicator Marker */}
-                    <div className="font-mono text-xs font-bold text-slate w-12 shrink-0 -ml-10 bg-paper pr-2 text-right">
-                      {slot.timeSlot || '12:00'}
+                    <div className="font-mono text-xs font-bold text-slate w-20 shrink-0 -ml-14 bg-paper pr-2 text-right">
+                      {formatSlotTime(slot)}
                     </div>
 
                     {/* Timeline Dot */}
@@ -326,24 +367,17 @@ export const TripHomeScreen: React.FC = () => {
                           <h3 className="font-serif text-lg font-bold text-ink">
                             {slot.title}
                           </h3>
-                          {isConfirmed && (
+                          {slot.description && (
                             <p className="font-sans text-xs text-slate mt-1">
-                              Gather the crew for coffee and croissants before heading out. • ₹{slot.cost}
+                              {slot.description}
                             </p>
                           )}
+                          <p className="font-mono text-[11px] text-slate mt-1">
+                            Est. Cost: ₹{slot.cost || '0.00'}
+                          </p>
                           {isInConsensus && (
                             <p className="font-sans text-xs text-slate mt-1">
                               The group is currently reviewing activity options for this time slot.
-                            </p>
-                          )}
-                          {isBranched && (
-                            <p className="font-sans text-xs text-slate mt-1">
-                              Relax at Candolim before visiting Fort Aguada in the afternoon.
-                            </p>
-                          )}
-                          {isEmpty && (
-                            <p className="font-sans text-xs text-slate italic mt-1">
-                              No activity planned yet for this slot.
                             </p>
                           )}
                         </div>

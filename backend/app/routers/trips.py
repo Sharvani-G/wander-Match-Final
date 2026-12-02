@@ -1,9 +1,9 @@
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from ..database import get_db
-from ..models import User, Trip, TripMember, Itinerary, ItineraryItem, SlotConsensus, JoinRequest, TripInviteCode, TripChatMessage, Photo, City
+from ..models import User, Trip, TripMember, Itinerary, ItineraryItem, SlotConsensus, JoinRequest, TripInviteCode, TripChatMessage, ChatMessageReply, Photo, City
 from ..schemas.trip import (
     CreateTripPhase1Input, AddItineraryItemsInput, TripUpdateInput, TripResponse,
     JoinRequestInput, JoinRequestResponse, JoinByCodeInput, ChatMessageInput, PhotoCreateInput
@@ -151,10 +151,52 @@ async def add_itinerary_items(
     if itinerary.version != body.expectedVersion:
         raise HTTPException(status_code=409, detail="Itinerary was modified by another member. Please reload.")
     
-    created_items = []
+    # Validate all cost values before mutating DB
+    parsed_costs = []
     for item_input in body.items:
+        raw_cost = (item_input.cost or "").strip()
+        if raw_cost == "":
+            parsed_costs.append(Decimal("0.00"))
+        else:
+            try:
+                val = Decimal(raw_cost)
+                if val < 0:
+                    raise HTTPException(status_code=400, detail=f"Cost for '{item_input.title}' cannot be negative.")
+                parsed_costs.append(val)
+            except InvalidOperation:
+                raise HTTPException(status_code=400, detail=f"Invalid numeric cost '{item_input.cost}' for '{item_input.title}'.")
+
+    existing_by_id = {}
+    if body.replace:
+        existing_rows = db.query(ItineraryItem).filter(
+            ItineraryItem.itinerary_id == itinerary.itinerary_id
+        ).all()
+        existing_by_id = {row.item_id: row for row in existing_rows}
+        kept_ids = {item_input.itmId for item_input in body.items if item_input.itmId and item_input.itmId in existing_by_id}
+        for row_id, row in existing_by_id.items():
+            if row_id not in kept_ids:
+                db.query(SlotConsensus).filter(SlotConsensus.item_id == row_id).delete()
+                db.delete(row)
+
+    created_items = []
+    for item_input, cost_val in zip(body.items, parsed_costs):
+        if body.replace and item_input.itmId and item_input.itmId in existing_by_id:
+            item = existing_by_id[item_input.itmId]
+            item.day_index = item_input.dayIndex
+            item.sort_order = item_input.sortOrder
+            item.starts_at = parse_time(item_input.startsAt, trip.start_date, item_input.dayIndex)
+            item.ends_at = parse_time(item_input.endsAt, trip.start_date, item_input.dayIndex)
+            item.item_type = item_input.entityType or "free"
+            item.entity_type = item_input.entityType
+            item.entity_id = item_input.entityId
+            item.title = item_input.title
+            item.cost = cost_val
+            item.currency = item_input.currency
+            item.explanation = item_input.description
+            created_items.append(item)
+            continue
+
         item_id = generate_id("itm_")
-        cost_val = Decimal(item_input.cost) if item_input.cost else Decimal("0.00")
         item = ItineraryItem(
             item_id=item_id,
             itinerary_id=itinerary.itinerary_id,
@@ -187,6 +229,9 @@ async def add_itinerary_items(
         )
         db.add(slot_consensus)
         created_items.append(item)
+
+    if body.publish is True and trip.status == "draft":
+        trip.status = "planning"
     
     # Bump itinerary version (optimistic concurrency)
     itinerary.version += 1
@@ -972,9 +1017,16 @@ async def get_trip_chat_messages(
         TripChatMessage.trip_id == trip_id
     ).order_by(TripChatMessage.created_at.asc()).all()
 
+    msg_ids = [m.message_id for m in messages]
+    replies_by_msg_id = {}
+    if msg_ids:
+        reply_rows = db.query(ChatMessageReply).filter(ChatMessageReply.message_id.in_(msg_ids)).all()
+        replies_by_msg_id = {r.message_id: r for r in reply_rows}
+
     result = []
     for msg in messages:
         sender = db.query(User).filter(User.user_id == msg.user_id).first()
+        reply_row = replies_by_msg_id.get(msg.message_id)
         result.append({
             "messageId": msg.message_id,
             "tripId": msg.trip_id,
@@ -984,6 +1036,11 @@ async def get_trip_chat_messages(
             "content": msg.content,
             "isProposal": msg.is_proposal or False,
             "proposalRefId": msg.proposal_ref_id,
+            "replyTo": {
+                "messageId": reply_row.reply_to_message_id,
+                "senderName": reply_row.reply_to_sender,
+                "content": reply_row.reply_to_content,
+            } if reply_row else None,
             "createdAt": str(msg.created_at)
         })
     return result
@@ -1000,6 +1057,9 @@ async def post_trip_chat_message(
     if not trip:
         raise HTTPException(status_code=404, detail="Trip not found")
 
+    if not body.content or not body.content.strip():
+        raise HTTPException(status_code=400, detail="Message content cannot be empty")
+
     msg_id = generate_id("msg_")
     msg = TripChatMessage(
         message_id=msg_id,
@@ -1010,7 +1070,36 @@ async def post_trip_chat_message(
         proposal_ref_id=body.proposalRefId,
     )
     db.add(msg)
+
+    reply_payload = None
+    if body.replyToMessageId:
+        ref_msg = db.query(TripChatMessage).filter(
+            TripChatMessage.message_id == body.replyToMessageId,
+            TripChatMessage.trip_id == trip_id
+        ).first()
+        if ref_msg:
+            ref_sender = db.query(User).filter(User.user_id == ref_msg.user_id).first()
+            r_sender = ref_sender.display_name if ref_sender else (body.replyToSender or "Member")
+            r_content = ref_msg.content
+        else:
+            r_sender = body.replyToSender or "Member"
+            r_content = body.replyToContent or ""
+
+        reply_row = ChatMessageReply(
+            message_id=msg_id,
+            reply_to_message_id=body.replyToMessageId,
+            reply_to_sender=r_sender,
+            reply_to_content=r_content,
+        )
+        db.add(reply_row)
+        reply_payload = {
+            "messageId": body.replyToMessageId,
+            "senderName": r_sender,
+            "content": r_content,
+        }
+
     db.commit()
+    db.refresh(msg)
 
     return {
         "messageId": msg_id,
@@ -1021,6 +1110,7 @@ async def post_trip_chat_message(
         "content": msg.content,
         "isProposal": msg.is_proposal,
         "proposalRefId": msg.proposal_ref_id,
+        "replyTo": reply_payload,
         "createdAt": str(msg.created_at)
     }
 

@@ -1,31 +1,104 @@
 import os
+import hashlib
+import hmac
 from fastapi import APIRouter, Depends, HTTPException, Request, Header
 from sqlalchemy.orm import Session
 from ..database import get_db
-from ..models import User, UserPreference
-from ..schemas.user import PreferencesInput, ProfileUpdateInput, RegisterInput, LoginInput
+from ..models import User, UserPreference, LocalCredential
+from ..schemas.user import PreferencesInput, ProfileUpdateInput, RegisterInput, LoginInput, GoogleLocalLoginInput
 from ..services.clerk_auth import get_current_user
 from ..utils import generate_id
 
 router = APIRouter()
 
+
+def _hash_password(password: str) -> str:
+    salt = os.urandom(16).hex()
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100_000).hex()
+    return f"pbkdf2_sha256${salt}${digest}"
+
+
+def _verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        scheme, salt, digest = stored_hash.split("$", 2)
+        if scheme != "pbkdf2_sha256":
+            return False
+        candidate = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100_000).hex()
+        return hmac.compare_digest(candidate, digest)
+    except Exception:
+        return False
+
+
+def _upsert_local_credential(db: Session, user_id: str, password: str) -> None:
+    cred = db.query(LocalCredential).filter(LocalCredential.user_id == user_id).first()
+    hashed = _hash_password(password)
+    if cred:
+        cred.password_hash = hashed
+    else:
+        db.add(LocalCredential(
+            credential_id=generate_id("crd_"),
+            user_id=user_id,
+            password_hash=hashed,
+        ))
+
+
+def _compute_age_group(age_val: int) -> str:
+    if age_val <= 24:
+        return "18-24"
+    if age_val <= 30:
+        return "25-30"
+    if age_val <= 40:
+        return "31-40"
+    return "40+"
+
+
 @router.post("/api/auth/register")
 async def register_user(body: RegisterInput, db: Session = Depends(get_db)):
-    """Registers a new user and creates their profile and preference records in DB."""
+    """Registers a new user (or updates preferences/credentials if completing signup)."""
     email_clean = body.email.strip().lower()
+    if not email_clean or "@" not in email_clean:
+        raise HTTPException(status_code=400, detail="Please enter a valid email address.")
+
     existing = db.query(User).filter(User.email == email_clean).first()
     if existing:
+        age_group_val = None
+        changed = False
+        if body.password:
+            _upsert_local_credential(db, existing.user_id, body.password)
+            changed = True
+        if any(v is not None for v in (body.age, body.languages, body.interests, body.pace)):
+            prefs = db.query(UserPreference).filter(UserPreference.user_id == existing.user_id).first()
+            if not prefs:
+                prefs = UserPreference(
+                    preference_id=generate_id("prf_"),
+                    user_id=existing.user_id,
+                )
+                db.add(prefs)
+            if body.languages is not None:
+                prefs.preferred_languages = ",".join(body.languages)
+            if body.interests is not None:
+                prefs.interests = ",".join(body.interests)
+            if body.pace is not None:
+                prefs.pace = body.pace
+            if body.age is not None:
+                prefs.age = body.age
+                prefs.age_group = _compute_age_group(body.age)
+            age_group_val = prefs.age_group
+            changed = True
+        if changed:
+            db.commit()
         return {
             "usrId": existing.user_id,
             "email": existing.email,
             "displayName": existing.display_name,
+            "ageGroup": age_group_val,
             "message": "User already exists — logged in."
         }
     
     new_id = generate_id("usr_")
     new_user = User(
         user_id=new_id,
-        display_name=body.displayName.strip(),
+        display_name=body.displayName.strip() or email_clean.split("@")[0],
         email=email_clean,
         home_city_id="cty_bali",
         home_currency="USD",
@@ -37,22 +110,20 @@ async def register_user(body: RegisterInput, db: Session = Depends(get_db)):
         status="active",
     )
     db.add(new_user)
-    
-    # Compute age group if age provided
-    def compute_age_group(age_val: int) -> str:
-        if age_val <= 24: return "18-24"
-        if age_val <= 30: return "25-30"
-        if age_val <= 40: return "31-40"
-        return "40+"
 
+    if body.password:
+        _upsert_local_credential(db, new_id, body.password)
+
+    age_val = body.age or 25
+    age_group_val = _compute_age_group(age_val)
     prefs = UserPreference(
         preference_id=generate_id("prf_"),
         user_id=new_id,
         preferred_languages=",".join(body.languages) if body.languages else "English",
         interests=",".join(body.interests) if body.interests else "Heritage,Food,Trekking",
         pace=body.pace or "relaxed",
-        age=body.age or 25,
-        age_group=compute_age_group(body.age or 25),
+        age=age_val,
+        age_group=age_group_val,
     )
     db.add(prefs)
     db.commit()
@@ -61,12 +132,13 @@ async def register_user(body: RegisterInput, db: Session = Depends(get_db)):
         "usrId": new_user.user_id,
         "email": new_user.email,
         "displayName": new_user.display_name,
+        "ageGroup": age_group_val,
         "message": "Account created successfully!"
     }
 
 @router.post("/api/auth/login")
 async def login_user(body: LoginInput, db: Session = Depends(get_db)):
-    """Logs in an existing user strictly by email."""
+    """Logs in an existing user by email and verifies stored password if registered."""
     email_clean = body.email.strip().lower()
     user = db.query(User).filter(User.email == email_clean).first()
     if not user:
@@ -75,10 +147,84 @@ async def login_user(body: LoginInput, db: Session = Depends(get_db)):
             detail="Account not found with this email address. Please click Sign Up to create your account."
         )
 
+    cred = db.query(LocalCredential).filter(LocalCredential.user_id == user.user_id).first()
+    if cred:
+        if not body.password or not _verify_password(body.password, cred.password_hash):
+            raise HTTPException(
+                status_code=401,
+                detail="Incorrect password for this account. Please try again."
+            )
+
     return {
         "usrId": user.user_id,
         "email": user.email,
         "displayName": user.display_name,
+    }
+
+
+@router.get("/api/auth/demo-accounts")
+async def list_demo_accounts(db: Session = Depends(get_db)):
+    """Returns sample active accounts for local dev account switching when OAuth isn't configured."""
+    users = db.query(User).filter(User.status == "active").limit(6).all()
+    return [
+        {
+            "usrId": u.user_id,
+            "displayName": u.display_name or u.email.split("@")[0],
+            "email": u.email,
+        }
+        for u in users
+    ]
+
+
+@router.post("/api/auth/google-local")
+async def google_local_login(body: GoogleLocalLoginInput, db: Session = Depends(get_db)):
+    """Local dev Google fallback: signs into an existing account or provisions a new one by email."""
+    email_clean = body.email.strip().lower()
+    if not email_clean or "@" not in email_clean:
+        raise HTTPException(status_code=400, detail="Please enter a valid email address.")
+
+    existing = db.query(User).filter(User.email == email_clean).first()
+    if existing:
+        return {
+            "usrId": existing.user_id,
+            "email": existing.email,
+            "displayName": existing.display_name,
+            "isNew": False,
+        }
+
+    display_name = (body.displayName or "").strip() or email_clean.split("@")[0].replace(".", " ").title()
+    new_id = generate_id("usr_")
+    new_user = User(
+        user_id=new_id,
+        display_name=display_name,
+        email=email_clean,
+        home_city_id="cty_bali",
+        home_currency="USD",
+        locale="en",
+        budget_band="mid",
+        travel_style="comfort",
+        traveller_type="friends",
+        segment="light",
+        status="active",
+    )
+    db.add(new_user)
+    prefs = UserPreference(
+        preference_id=generate_id("prf_"),
+        user_id=new_id,
+        preferred_languages="English",
+        interests="Heritage,Food,Trekking",
+        pace="relaxed",
+        age=25,
+        age_group=_compute_age_group(25),
+    )
+    db.add(prefs)
+    db.commit()
+
+    return {
+        "usrId": new_user.user_id,
+        "email": new_user.email,
+        "displayName": new_user.display_name,
+        "isNew": True,
     }
 
 

@@ -126,9 +126,14 @@ export const ProposeActivityModal: React.FC<ProposeActivityModalProps> = ({
           <Input
             label="Cost Change"
             type="text"
+            inputMode="decimal"
             value={costDelta}
-            onChange={(e) => setCostDelta(e.target.value)}
-            placeholder="e.g. 15.00"
+            onChange={(e) => {
+              const cleaned = e.target.value.replace(/[^0-9.-]/g, '')
+              const normalized = cleaned.replace(/(?!^)-/g, '').replace(/(\..*)\./g, '$1')
+              setCostDelta(normalized)
+            }}
+            placeholder="e.g. 500.00"
             required
           />
 
@@ -139,8 +144,8 @@ export const ProposeActivityModal: React.FC<ProposeActivityModalProps> = ({
               onChange={(e) => setCurrency(e.target.value)}
               className="bg-paper border border-slate-light rounded-[8px] px-3 py-2 text-sm text-ink font-sans outline-none min-h-[44px]"
             >
-              <option value="USD">USD</option>
               <option value="INR">INR</option>
+              <option value="USD">USD</option>
               <option value="EUR">EUR</option>
               <option value="GBP">GBP</option>
               <option value="SGD">SGD</option>

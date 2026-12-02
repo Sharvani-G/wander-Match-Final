@@ -347,7 +347,9 @@ export const SoloMatchScreen: React.FC = () => {
               </div>
               <div className="flex-1 min-w-[200px]">
                 <Input
-                  label="Max Daily Budget (INR/USD)"
+                  label="Max Daily Budget (INR)"
+                  type="number"
+                  min={0}
                   value={guideMaxBudget}
                   onChange={(e) => setGuideMaxBudget(e.target.value)}
                   placeholder="e.g. 2500"

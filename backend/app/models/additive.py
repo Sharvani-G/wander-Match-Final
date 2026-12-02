@@ -104,3 +104,20 @@ class TripInviteCode(Base):
     revoked_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
+
+class LocalCredential(Base):
+    __tablename__ = 'local_credentials'
+    credential_id = Column(Text, primary_key=True) # crd_ prefixed
+    user_id = Column(Text, ForeignKey('users.user_id'), unique=True, nullable=False)
+    password_hash = Column(Text, nullable=False) # pbkdf2_sha256$<salt>$<digest>
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class ChatMessageReply(Base):
+    __tablename__ = 'chat_message_replies'
+    message_id = Column(Text, ForeignKey('trip_chat_messages.message_id'), primary_key=True)
+    reply_to_message_id = Column(Text, nullable=False)
+    reply_to_sender = Column(Text, nullable=False)
+    reply_to_content = Column(Text, nullable=False)
+

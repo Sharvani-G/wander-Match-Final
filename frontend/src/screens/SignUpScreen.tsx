@@ -5,6 +5,7 @@ import { PageWrapper } from '../components/layout/PageWrapper'
 import { Button } from '../components/ui/Button'
 import { Input } from '../components/ui/Input'
 import { FaceRegistration } from '../components/face/FaceRegistration'
+import { GoogleAccountModal } from '../components/auth/GoogleAccountModal'
 import { registerUser } from '../lib/api'
 import { useAuthContext } from '../context/AuthContext'
 import { Check } from 'lucide-react'
@@ -66,6 +67,8 @@ export const SignUpScreen: React.FC = () => {
   const [computedAgeGroup, setComputedAgeGroup] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
   const [activeUserId, setActiveUserId] = useState<string | null>(null)
+  const [isGoogleModalOpen, setIsGoogleModalOpen] = useState(false)
+  const [errorMsg, setErrorMsg] = useState('')
 
   const toggleLanguage = (lang: string) => {
     setSelectedLanguages((prev) =>
@@ -81,19 +84,36 @@ export const SignUpScreen: React.FC = () => {
 
   const handleStep1Submit = async (e: React.FormEvent) => {
     e.preventDefault()
+    const cleanEmail = email.trim().toLowerCase()
+    const cleanName = name.trim()
+    if (!cleanName || !cleanEmail || !cleanEmail.includes('@')) {
+      setErrorMsg('Please enter your full name and a valid email address.')
+      return
+    }
+    if (!password) {
+      setErrorMsg('Please enter a password for your account.')
+      return
+    }
+
+    setSubmitting(true)
+    setErrorMsg('')
     try {
       const res = await registerUser({
-        displayName: name || 'Wanderer',
-        email: email || 'user@example.com',
+        displayName: cleanName,
+        email: cleanEmail,
+        password,
       })
-      if (res?.usrId) {
-        setActiveUserId(res.usrId)
-        await signInLocal(res.usrId)
+      if (!res?.usrId) {
+        setErrorMsg('Could not create your account. Please try again.')
+        return
       }
-    } catch (err) {
-      console.warn('Dev register step 1 fallback:', err)
+      setActiveUserId(res.usrId)
+      setStep(2)
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Could not reach the server to create your account. Please try again.')
+    } finally {
+      setSubmitting(false)
     }
-    setStep(2)
   }
 
   const handleGoogleSignUp = async () => {
@@ -110,30 +130,20 @@ export const SignUpScreen: React.FC = () => {
       }
     }
 
-    const cleanEmail = email.trim().toLowerCase() || `google_${Date.now()}@example.com`
-    const cleanName = name.trim() || 'Google Wanderer'
-    try {
-      const res = await registerUser({
-        displayName: cleanName,
-        email: cleanEmail,
-      })
-      if (res?.usrId) {
-        setActiveUserId(res.usrId)
-        await signInLocal(res.usrId)
-      }
-    } catch (err) {
-      console.warn('Google sign up fallback:', err)
-    }
-    setStep(2)
+    setIsGoogleModalOpen(true)
   }
 
   const handleStep2Submit = async (e: React.FormEvent) => {
     e.preventDefault()
     setSubmitting(true)
+    setErrorMsg('')
     try {
+      const cleanEmail = email.trim().toLowerCase()
+      const cleanName = name.trim() || 'Wanderer'
       const res = await registerUser({
-        displayName: name || 'Wanderer',
-        email: email || 'user@example.com',
+        displayName: cleanName,
+        email: cleanEmail,
+        password: password || undefined,
         age: Number(age),
         languages: selectedLanguages,
         interests: selectedInterests,
@@ -141,38 +151,42 @@ export const SignUpScreen: React.FC = () => {
       })
       if (res?.usrId) {
         setActiveUserId(res.usrId)
-        await signInLocal(res.usrId)
       }
       if (res?.ageGroup) {
         setComputedAgeGroup(res.ageGroup)
       }
       setTimeout(() => {
         setStep(3)
-      }, 1000)
-    } catch (err) {
-      setStep(3)
+      }, 600)
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Could not save preferences. Please try again.')
     } finally {
       setSubmitting(false)
     }
   }
 
   const handleFinish = async () => {
-    if (activeUserId) {
-      await signInLocal(activeUserId)
-    } else {
-      const cleanEmail = email.trim().toLowerCase() || `user_${Date.now()}@example.com`
-      const cleanName = name.trim() || 'New Wanderer'
+    let finalUserId = activeUserId
+    const cleanEmail = email.trim().toLowerCase()
+    const cleanName = name.trim() || 'New Wanderer'
+
+    if (!finalUserId && cleanEmail) {
       const res = await registerUser({
         displayName: cleanName,
         email: cleanEmail,
+        password: password || undefined,
         age: Number(age) || 25,
         languages: selectedLanguages,
         interests: selectedInterests,
         pace,
       })
       if (res?.usrId) {
-        await signInLocal(res.usrId)
+        finalUserId = res.usrId
       }
+    }
+
+    if (finalUserId) {
+      await signInLocal(finalUserId)
     }
     navigate('/trips')
   }
@@ -180,7 +194,7 @@ export const SignUpScreen: React.FC = () => {
 
 
   return (
-    <PageWrapper>
+    <PageWrapper hideSidebar={true}>
       <div className="flex flex-col items-center justify-center p-6 min-h-[calc(100vh-65px)] bg-paper">
         <div className="w-full max-w-xl">
           {/* Progress Indicator */}
@@ -220,6 +234,12 @@ export const SignUpScreen: React.FC = () => {
                     </p>
                   </div>
 
+                  {errorMsg && (
+                    <div className="bg-rose-50 border border-rose-200 text-rose-700 text-xs p-3 rounded-md font-sans">
+                      {errorMsg}
+                    </div>
+                  )}
+
                   {/* Google Sign In Button */}
                   <button
                     type="button"
@@ -253,9 +273,11 @@ export const SignUpScreen: React.FC = () => {
                     <div className="flex-grow border-t border-slate-light"></div>
                   </div>
 
-                  <form onSubmit={handleStep1Submit} className="flex flex-col gap-4">
+                  <form onSubmit={handleStep1Submit} autoComplete="on" className="flex flex-col gap-4">
                     <Input
                       label="Full Name"
+                      name="name"
+                      autoComplete="name"
                       value={name}
                       onChange={(e) => setName(e.target.value)}
                       placeholder="Alex Chen"
@@ -263,16 +285,21 @@ export const SignUpScreen: React.FC = () => {
                     />
                     <Input
                       label="Email Address"
+                      name="email"
                       type="email"
+                      autoComplete="email"
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
                       placeholder="alex@example.com"
                       required
                     />
                     <div className="flex flex-col gap-1">
-                      <label className="text-xs font-medium text-slate font-sans">Password</label>
+                      <label htmlFor="signup-password" className="text-xs font-medium text-slate font-sans">Password</label>
                       <input
+                        id="signup-password"
+                        name="password"
                         type="password"
+                        autoComplete="new-password"
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
                         placeholder="••••••••"
@@ -424,12 +451,31 @@ export const SignUpScreen: React.FC = () => {
           {/* Step 3: Optional Face Registration */}
           {step === 3 && (
             <FaceRegistration
+              userId={activeUserId}
+              displayName={name}
               onComplete={handleFinish}
               onSkip={handleFinish}
             />
           )}
         </div>
       </div>
+
+      <GoogleAccountModal
+        isOpen={isGoogleModalOpen}
+        onClose={() => setIsGoogleModalOpen(false)}
+        initialEmail={email}
+        onAccountReady={async (account) => {
+          setActiveUserId(account.usrId)
+          setEmail(account.email)
+          setName(account.displayName)
+          if (account.isNew) {
+            setStep(2)
+          } else {
+            await signInLocal(account.usrId)
+            navigate('/trips')
+          }
+        }}
+      />
     </PageWrapper>
   )
 }

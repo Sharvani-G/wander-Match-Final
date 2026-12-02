@@ -6,7 +6,7 @@ import { Input } from '../components/ui/Input'
 import { useAuthContext } from '../context/AuthContext'
 import { useTripContext } from '../context/TripContext'
 import { apiFetch } from '../lib/api'
-import { User, Globe, Heart, Shield, Users, LogOut, Tag, Hash, FileText, Check, DollarSign } from 'lucide-react'
+import { User, Globe, Heart, Shield, Users, LogOut, Tag, Hash, FileText, Check, IndianRupee } from 'lucide-react'
 
 export const AccountScreen: React.FC = () => {
   const navigate = useNavigate()
@@ -475,20 +475,22 @@ export const AccountScreen: React.FC = () => {
                   onChange={(e) => setBudgetBand(e.target.value)}
                   className="w-full bg-paper border border-slate-light rounded-[8px] px-3 py-2 text-xs font-sans text-ink outline-none focus:border-route min-h-[38px]"
                 >
-                  <option value="BUDGET">Budget ($)</option>
-                  <option value="MID_RANGE">Mid-Range ($$)</option>
-                  <option value="LUXURY">Luxury ($$$)</option>
+                  <option value="BUDGET">Budget (₹)</option>
+                  <option value="MID_RANGE">Mid-Range (₹₹)</option>
+                  <option value="LUXURY">Luxury (₹₹₹)</option>
                 </select>
               </div>
 
               <div>
                 <label className="font-mono text-xs font-bold text-slate block mb-1 flex items-center gap-1">
-                  <DollarSign className="w-3.5 h-3.5 text-route" />
-                  <span>Max Daily Budget (USD)</span>
+                  <IndianRupee className="w-3.5 h-3.5 text-route" />
+                  <span>Max Daily Budget (INR)</span>
                 </label>
                 <input
                   type="number"
-                  placeholder="e.g. 150"
+                  min={0}
+                  step="any"
+                  placeholder="e.g. 3000"
                   value={maxDailyBudget}
                   onChange={(e) => setMaxDailyBudget(e.target.value)}
                   className="w-full bg-paper border border-slate-light rounded-[8px] px-3 py-2 text-xs font-mono text-ink outline-none focus:border-route min-h-[38px]"

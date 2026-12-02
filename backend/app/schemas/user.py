@@ -34,3 +34,7 @@ class LoginInput(BaseModel):
     email: str
     password: Optional[str] = None
 
+class GoogleLocalLoginInput(BaseModel):
+    email: str
+    displayName: Optional[str] = None
+

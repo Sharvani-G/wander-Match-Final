@@ -142,7 +142,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           furtherPreferences: prefs.furtherPreferences || '',
           pace: prefs.pace || 'relaxed',
           maxDailyBudget: prefs.maxDailyBudget || null,
-          preferredCurrency: 'USD',
+          preferredCurrency: 'INR',
         } : null,
       }
     }

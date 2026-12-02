@@ -10,6 +10,7 @@ import { Shield, Users, Plus, Trash2, Check, ChevronDown, ChevronUp, Compass } f
 
 export interface ItineraryItemDraft {
   id: string
+  itmId?: string
   dayIndex: number
   sortOrder: number
   startsAt: string
@@ -20,6 +21,21 @@ export interface ItineraryItemDraft {
   cost: string
   currency: string
   isExpanded?: boolean
+}
+
+const extractTimeHHMM = (val?: string | null, fallback = '09:00'): string => {
+  if (!val) return fallback
+  const match = String(val).match(/(\d{2}:\d{2})/)
+  return match ? match[1] : fallback
+}
+
+const sanitizeCostInput = (raw: string): string => {
+  const digitsAndDots = raw.replace(/[^0-9.]/g, '')
+  const firstDot = digitsAndDots.indexOf('.')
+  if (firstDot === -1) return digitsAndDots
+  const intPart = digitsAndDots.slice(0, firstDot)
+  const decPart = digitsAndDots.slice(firstDot + 1).replace(/\./g, '').slice(0, 2)
+  return `${intPart}.${decPart}`
 }
 
 export const CreateTripScreen: React.FC = () => {
@@ -82,6 +98,9 @@ export const CreateTripScreen: React.FC = () => {
       if (t.visibility) setVisibility(t.visibility as any)
       if (t.notes) setNotes(t.notes)
       setCreatedTrpId(t.trpId)
+      if (t.itinerary?.version) {
+        setExpectedVersion(t.itinerary.version)
+      }
       const calculatedDays = computeDaysArray(t.startDate, t.endDate)
       setDays(calculatedDays)
       
@@ -89,14 +108,15 @@ export const CreateTripScreen: React.FC = () => {
       if (existingItems.length > 0) {
         setItems(existingItems.map((item: any) => ({
           id: item.itmId || `item_${Date.now()}_${Math.random()}`,
+          itmId: item.itmId,
           dayIndex: item.dayIndex || 1,
           sortOrder: item.sortOrder || 1,
-          startsAt: item.startsAt || '09:00',
-          endsAt: item.endsAt || '11:00',
+          startsAt: extractTimeHHMM(item.startsAt, '09:00'),
+          endsAt: extractTimeHHMM(item.endsAt, '11:00'),
           title: item.title || 'Activity',
           description: item.description || '',
           entityType: item.entityType || 'poi',
-          cost: item.cost || '0.00',
+          cost: sanitizeCostInput(String(item.cost ?? '0.00')) || '0.00',
           currency: item.currency || 'INR',
           isExpanded: false
         })))
@@ -272,10 +292,28 @@ export const CreateTripScreen: React.FC = () => {
   // Phase 2 Submit (Save Draft or Publish Itinerary)
   const handlePhase2Submit = async (saveAsDraft: boolean) => {
     if (!createdTrpId) {
-      addToast('Itinerary saved to dashboard!', 'success')
-      navigate('/trips')
+      addToast('Missing trip ID — please create the trip first.', 'conflict')
       return
     }
+
+    const sanitizedItems = items.map((item) => {
+      const cleaned = sanitizeCostInput(String(item.cost ?? ''))
+      const numeric = cleaned && cleaned !== '.' ? cleaned : '0.00'
+      return {
+        itmId: item.itmId || null,
+        dayIndex: item.dayIndex,
+        sortOrder: item.sortOrder,
+        startsAt: item.startsAt,
+        endsAt: item.endsAt,
+        title: item.title.trim() || 'Untitled Activity',
+        description: item.description,
+        entityType: item.entityType,
+        entityId: null,
+        cost: numeric,
+        currency: item.currency || 'INR',
+      }
+    })
+
     setIsSubmitting(true)
     try {
       const res = await apiFetch(
@@ -284,22 +322,17 @@ export const CreateTripScreen: React.FC = () => {
           method: 'POST',
           body: JSON.stringify({
             expectedVersion,
-            items: items.map((item) => ({
-              dayIndex: item.dayIndex,
-              sortOrder: item.sortOrder,
-              startsAt: item.startsAt,
-              endsAt: item.endsAt,
-              title: item.title,
-              description: item.description,
-              entityType: item.entityType,
-              entityId: null,
-              cost: item.cost || '0.00',
-              currency: item.currency || 'INR',
-            })),
+            replace: true,
+            publish: !saveAsDraft,
+            items: sanitizedItems,
           }),
         },
         getToken
       )
+
+      if (res?.newVersion) {
+        setExpectedVersion(res.newVersion)
+      }
 
       if (saveAsDraft) {
         addToast(`Itinerary saved as draft! Visible on dashboard.`, 'success')
@@ -312,8 +345,7 @@ export const CreateTripScreen: React.FC = () => {
       if (err.status === 409 || err.message?.includes('409') || err.message?.includes('modified')) {
         addToast('Someone else edited — please refresh', 'conflict')
       } else {
-        addToast('Trip saved to dashboard!', 'success')
-        navigate('/trips')
+        addToast(err.message || 'Failed to save itinerary. Please check your entries.', 'conflict')
       }
     } finally {
       setIsSubmitting(false)
@@ -683,8 +715,10 @@ export const CreateTripScreen: React.FC = () => {
                                 <label className="font-mono text-[10px] font-bold text-slate block mb-1">Cost (₹)</label>
                                 <input
                                   type="text"
+                                  inputMode="decimal"
                                   value={item.cost}
-                                  onChange={(e) => handleUpdateSlot(item.id, 'cost', e.target.value)}
+                                  placeholder="0.00"
+                                  onChange={(e) => handleUpdateSlot(item.id, 'cost', sanitizeCostInput(e.target.value))}
                                   className="w-full bg-paper border border-slate-light rounded-[6px] px-2 py-1 text-xs font-mono text-ink"
                                 />
                               </div>

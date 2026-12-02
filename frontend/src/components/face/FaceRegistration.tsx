@@ -7,11 +7,15 @@ import { useAuthContext } from '../../context/AuthContext'
 export interface FaceRegistrationProps {
   onComplete: (success: boolean) => void
   onSkip?: () => void
+  userId?: string | null
+  displayName?: string | null
 }
 
 export const FaceRegistration: React.FC<FaceRegistrationProps> = ({
   onComplete,
   onSkip,
+  userId,
+  displayName,
 }) => {
   const { getToken, user } = useAuthContext()
 
@@ -34,8 +38,8 @@ export const FaceRegistration: React.FC<FaceRegistrationProps> = ({
     formData.append('straight', straightPhoto)
     formData.append('left', leftPhoto)
     formData.append('right', rightPhoto)
-    const effectiveUserId = user?.id || 'usr_panchami'
-    const effectiveName = user?.fullName || 'Panchami'
+    const effectiveUserId = userId || user?.id || 'usr_panchami'
+    const effectiveName = displayName || user?.fullName || 'Panchami'
     formData.append('usrId', effectiveUserId)
     formData.append('displayName', effectiveName)
 

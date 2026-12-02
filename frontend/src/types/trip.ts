@@ -22,6 +22,7 @@ export interface ItineraryItem {
   entityType: string | null
   entityId: string | null
   title: string
+  description?: string | null
   cost: string // money as string e.g. "65.00"
   currency: string
   slotStatus: SlotStatus

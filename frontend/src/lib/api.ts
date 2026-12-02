@@ -74,6 +74,12 @@ export interface ReconcileResult {
   currentRound?: number
 }
 
+export interface ReplyPreview {
+  messageId: string
+  senderName: string
+  content: string
+}
+
 export interface ChatMessage {
   msgId: string
   trpId: string
@@ -82,11 +88,15 @@ export interface ChatMessage {
   text: string
   sentAt: string
   proposalId?: string
+  replyTo?: ReplyPreview | null
 }
 
 export interface SendMessageInput {
   trpId: string
   text: string
+  replyToMessageId?: string
+  replyToSender?: string
+  replyToContent?: string
 }
 
 export interface ProposeChatResult {
@@ -178,12 +188,26 @@ export async function modifyBranch(
   }, getToken)
 }
 
+function normalizeChatMessage(raw: any): ChatMessage {
+  return {
+    msgId: raw.msgId || raw.messageId,
+    trpId: raw.trpId || raw.tripId,
+    usrId: raw.usrId || raw.userId,
+    displayName: raw.displayName || raw.senderName || 'Member',
+    text: raw.text ?? raw.content ?? '',
+    sentAt: raw.sentAt || raw.createdAt || new Date().toISOString(),
+    proposalId: raw.proposalId || raw.proposalRefId || undefined,
+    replyTo: raw.replyTo || null,
+  }
+}
+
 // GET chat messages
 export async function getChatMessages(
   trpId: string,
   getToken: () => Promise<string | null>
 ): Promise<ChatMessage[]> {
-  return apiFetch<ChatMessage[]>(`/api/trips/${trpId}/messages`, {}, getToken)
+  const rows = await apiFetch<any[]>(`/api/trips/${trpId}/chat`, {}, getToken)
+  return Array.isArray(rows) ? rows.map(normalizeChatMessage) : []
 }
 
 // POST chat message
@@ -191,10 +215,17 @@ export async function sendChatMessage(
   body: SendMessageInput,
   getToken: () => Promise<string | null>
 ): Promise<ChatMessage> {
-  return apiFetch<ChatMessage>('/api/messages', {
+  const raw = await apiFetch<any>(`/api/trips/${body.trpId}/chat`, {
     method: 'POST',
-    body: JSON.stringify(body),
+    body: JSON.stringify({
+      content: body.text,
+      isProposal: false,
+      replyToMessageId: body.replyToMessageId || null,
+      replyToSender: body.replyToSender || null,
+      replyToContent: body.replyToContent || null,
+    }),
   }, getToken)
+  return normalizeChatMessage(raw)
 }
 
 // POST propose chat message as plan
@@ -347,6 +378,28 @@ export async function registerUser(data: {
 // POST login user directly from DB
 export async function loginUser(data: { email: string; password?: string }): Promise<any> {
   return apiFetch('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify(data),
+  })
+}
+
+export interface DemoAccount {
+  usrId: string
+  displayName: string
+  email: string
+}
+
+// GET seeded/demo accounts for local account switching
+export async function getDemoAccounts(): Promise<DemoAccount[]> {
+  return apiFetch<DemoAccount[]>('/api/auth/demo-accounts')
+}
+
+// POST local Google fallback sign-in / auto-provision by email
+export async function googleLocalLogin(data: {
+  email: string
+  displayName?: string
+}): Promise<{ usrId: string; email: string; displayName: string; isNew: boolean }> {
+  return apiFetch('/api/auth/google-local', {
     method: 'POST',
     body: JSON.stringify(data),
   })

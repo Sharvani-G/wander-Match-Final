@@ -10,4 +10,5 @@ pydantic>=2.7.0
 pydantic-settings>=2.3.0
 cloudinary>=1.40.0
 psycopg2-binary>=2.9.9
+PyJWT[crypto]>=2.8.0
 

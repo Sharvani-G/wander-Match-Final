@@ -1,9 +1,10 @@
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { useNavigate, Link } from 'react-router-dom'
 import { useSignIn } from '@clerk/clerk-react'
 import { PageWrapper } from '../components/layout/PageWrapper'
 import { Button } from '../components/ui/Button'
 import { Input } from '../components/ui/Input'
+import { GoogleAccountModal } from '../components/auth/GoogleAccountModal'
 import { useAuthContext } from '../context/AuthContext'
 import { loginUser } from '../lib/api'
 
@@ -24,8 +25,23 @@ export const LoginScreen: React.FC = () => {
 
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
+  const [isGoogleModalOpen, setIsGoogleModalOpen] = useState(false)
   const [loading, setLoading] = useState(false)
   const [errorMsg, setErrorMsg] = useState('')
+
+  useEffect(() => {
+    try {
+      localStorage.removeItem('wm_remembered_email')
+      localStorage.removeItem('wm_saved_accounts')
+    } catch {
+      // Ignore storage errors
+    }
+  }, [])
+
+  const completeLocalLogin = async (account: { usrId: string }) => {
+    await signInLocal(account.usrId)
+    navigate('/trips')
+  }
 
   const handleSignInSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -40,14 +56,15 @@ export const LoginScreen: React.FC = () => {
     try {
       const res = await loginUser({ email: cleanEmail, password })
       if (res?.usrId) {
-        await signInLocal(res.usrId)
-        navigate('/trips')
+        await completeLocalLogin({ usrId: res.usrId })
       } else {
         setErrorMsg('Account not found for this email. Please click "Create Account / Sign Up" below.')
       }
     } catch (err: any) {
       const msg = err.message || ''
-      if (msg.includes('404') || msg.includes('not found') || msg.includes('Sign Up')) {
+      if (msg.includes('401') || msg.includes('Incorrect password')) {
+        setErrorMsg('Incorrect password for this account. Please try again.')
+      } else if (msg.includes('404') || msg.includes('not found') || msg.includes('Sign Up')) {
         setErrorMsg(`No account found for "${cleanEmail}". Please click "Create Account / Sign Up" below to register.`)
       } else {
         setErrorMsg('Login failed. Please check your credentials or click Sign Up to create an account.')
@@ -71,22 +88,8 @@ export const LoginScreen: React.FC = () => {
       }
     }
 
-    const cleanEmail = email.trim().toLowerCase() || 'google_user@example.com'
-    setLoading(true)
     setErrorMsg('')
-    try {
-      const res = await loginUser({ email: cleanEmail })
-      if (res?.usrId) {
-        await signInLocal(res.usrId)
-        navigate('/trips')
-      } else {
-        setErrorMsg('Google Account not registered yet. Please click Sign Up to create your account.')
-      }
-    } catch (err: any) {
-      setErrorMsg('Google login requires account registration. Please click Sign Up to create your profile.')
-    } finally {
-      setLoading(false)
-    }
+    setIsGoogleModalOpen(true)
   }
 
 
@@ -111,10 +114,12 @@ export const LoginScreen: React.FC = () => {
             </div>
           )}
 
-          <form onSubmit={handleSignInSubmit} className="flex flex-col gap-4">
+          <form onSubmit={handleSignInSubmit} autoComplete="on" className="flex flex-col gap-4">
             <Input
               label="Email Address"
+              name="email"
               type="email"
+              autoComplete="email"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="you@example.com"
@@ -123,13 +128,16 @@ export const LoginScreen: React.FC = () => {
 
             <div className="flex flex-col gap-1">
               <div className="flex items-center justify-between">
-                <label className="text-xs font-medium text-slate font-sans">Password</label>
+                <label htmlFor="login-password" className="text-xs font-medium text-slate font-sans">Password</label>
                 <a href="#forgot" className="text-xs font-sans text-slate hover:text-ink">
                   Forgot password?
                 </a>
               </div>
               <input
+                id="login-password"
+                name="password"
                 type="password"
+                autoComplete="current-password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="••••••••"
@@ -183,6 +191,15 @@ export const LoginScreen: React.FC = () => {
           </div>
         </div>
       </div>
+
+      <GoogleAccountModal
+        isOpen={isGoogleModalOpen}
+        onClose={() => setIsGoogleModalOpen(false)}
+        initialEmail={email}
+        onAccountReady={async (account) => {
+          await completeLocalLogin(account)
+        }}
+      />
     </PageWrapper>
   )
 }

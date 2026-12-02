@@ -58,7 +58,7 @@ export const ResolvedItineraryScreen: React.FC = () => {
               Confirmed Itinerary
             </h1>
             <p className="font-mono text-xs text-slate mt-0.5">
-              Total Budget Committed: ${totalCost.toFixed(2)} USD
+              Total Budget Committed: ₹{totalCost.toFixed(2)} INR
             </p>
           </div>
           <Button variant="secondary" onClick={() => navigate(`/trips/${trpId}`)}>
