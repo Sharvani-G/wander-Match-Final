@@ -60,9 +60,20 @@ export const TripHomeScreen: React.FC = () => {
 
   const getCurrentDayItems = (): ItineraryItem[] => {
     const dayIdx = typeof selectedDayTab === 'number' ? selectedDayTab : 1
+    const toMins = (v?: string | null) => {
+      if (!v) return 24 * 60
+      const m = String(v).match(/(\d{2}):(\d{2})/)
+      return m ? parseInt(m[1], 10) * 60 + parseInt(m[2], 10) : 24 * 60
+    }
     return allItems
       .filter((item: any) => item.dayIndex === dayIdx)
-      .sort((a: any, b: any) => (a.sortOrder || 0) - (b.sortOrder || 0))
+      .sort((a: any, b: any) => {
+        const startDiff = toMins(a.startsAt || a.timeSlot) - toMins(b.startsAt || b.timeSlot)
+        if (startDiff !== 0) return startDiff
+        const endDiff = toMins(a.endsAt) - toMins(b.endsAt)
+        if (endDiff !== 0) return endDiff
+        return (a.sortOrder || 0) - (b.sortOrder || 0)
+      })
   }
 
   const formatSlotTime = (slot: any): string => {
@@ -119,8 +130,15 @@ export const TripHomeScreen: React.FC = () => {
     }
   }
 
-  const handleProposalSuccess = () => {
-    addToast('New proposal added to slot!', 'success')
+  const handleProposalSuccess = (targetItmId?: string) => {
+    getTrip(trpId, getToken)
+      .then((t) => {
+        if (t) setTrip(t)
+      })
+      .catch(() => null)
+    if (targetItmId) {
+      navigate(`/trips/${trpId}/branches/${targetItmId}`)
+    }
   }
 
   const currentMode = trip?.mode || 'Mode NA'
@@ -345,10 +363,20 @@ export const TripHomeScreen: React.FC = () => {
           ) : (
             <div className="flex flex-col gap-6 pl-4 border-l-2 border-slate-light/60 ml-4 relative my-4">
               {getCurrentDayItems().map((slot) => {
-                const isConfirmed = slot.slotStatus === 'CONFIRMED'
-                const isInConsensus = slot.slotStatus === 'IN_CONSENSUS'
-                const isBranched = slot.slotStatus === 'BRANCHED'
-                const isEmpty = slot.slotStatus === 'EMPTY'
+                const statusUpper = (slot.slotStatus || 'EMPTY').toUpperCase()
+                const isConfirmed = statusUpper === 'CONFIRMED'
+                const isInConsensus = statusUpper === 'IN_CONSENSUS'
+                const isBranched = statusUpper === 'BRANCHED'
+                const init = slot.initialPlan
+                const displayTitle = isConfirmed ? slot.title : (init?.title || slot.title)
+                const displayDescription = isConfirmed
+                  ? slot.description
+                  : (init?.description !== undefined ? init.description : slot.description)
+                const displayCost = isConfirmed ? (slot.cost || '0.00') : (init?.cost || slot.cost || '0.00')
+                const hasConfirmedUpdate =
+                  isConfirmed &&
+                  init &&
+                  (init.title !== slot.title || String(init.cost) !== String(slot.cost))
 
                 return (
                   <div key={slot.itmId} className="relative flex items-start gap-6 group">
@@ -365,16 +393,21 @@ export const TripHomeScreen: React.FC = () => {
                       <div className="flex items-start justify-between gap-4">
                         <div>
                           <h3 className="font-serif text-lg font-bold text-ink">
-                            {slot.title}
+                            {displayTitle}
                           </h3>
-                          {slot.description && (
+                          {displayDescription && (
                             <p className="font-sans text-xs text-slate mt-1">
-                              {slot.description}
+                              {displayDescription}
                             </p>
                           )}
                           <p className="font-mono text-[11px] text-slate mt-1">
-                            Est. Cost: ₹{slot.cost || '0.00'}
+                            Est. Cost: ₹{displayCost}
                           </p>
+                          {hasConfirmedUpdate && (
+                            <p className="font-mono text-[11px] text-emerald-700 mt-1">
+                              Confirmed update from initial plan: {init.title} (₹{init.cost})
+                            </p>
+                          )}
                           {isInConsensus && (
                             <p className="font-sans text-xs text-slate mt-1">
                               The group is currently reviewing activity options for this time slot.
@@ -401,31 +434,35 @@ export const TripHomeScreen: React.FC = () => {
                       </div>
 
                       {/* Actions depending on slot status */}
-                      {isInConsensus && (
-                        <div className="pt-2">
+                      <div className="pt-2 flex flex-wrap items-center gap-3">
+                        {isInConsensus && (
                           <Button
                             onClick={() => navigate(`/trips/${trpId}/branches/${slot.itmId}`)}
                             className="py-1.5 px-4 text-xs font-semibold"
                           >
                             Go to Propose &amp; Resolve &rarr;
                           </Button>
-                        </div>
-                      )}
-
-                      {isEmpty && (
-                        <div className="pt-1">
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveSlot(slot)
+                            setIsProposeOpen(true)
+                          }}
+                          className="text-xs font-mono text-route font-bold hover:underline"
+                        >
+                          + Propose Alternative Activity
+                        </button>
+                        {!isInConsensus && (
                           <button
                             type="button"
-                            onClick={() => {
-                              setActiveSlot(slot)
-                              setIsProposeOpen(true)
-                            }}
-                            className="text-xs font-mono text-route font-bold hover:underline"
+                            onClick={() => navigate(`/trips/${trpId}/branches/${slot.itmId}`)}
+                            className="text-xs font-mono text-slate hover:text-ink hover:underline"
                           >
-                            + Explore options in Propose &amp; Resolve
+                            View in Propose &amp; Resolve &rarr;
                           </button>
-                        </div>
-                      )}
+                        )}
+                      </div>
                     </div>
                   </div>
                 )

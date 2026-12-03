@@ -29,6 +29,30 @@ const extractTimeHHMM = (val?: string | null, fallback = '09:00'): string => {
   return match ? match[1] : fallback
 }
 
+const toMinutes = (hhmm?: string | null): number => {
+  if (!hhmm) return 24 * 60
+  const m = String(hhmm).match(/(\d{2}):(\d{2})/)
+  if (!m) return 24 * 60
+  return parseInt(m[1], 10) * 60 + parseInt(m[2], 10)
+}
+
+const sortItemsChronologically = (list: ItineraryItemDraft[]): ItineraryItemDraft[] => {
+  const sorted = [...list].sort((a, b) => {
+    if (a.dayIndex !== b.dayIndex) return a.dayIndex - b.dayIndex
+    const startDiff = toMinutes(a.startsAt) - toMinutes(b.startsAt)
+    if (startDiff !== 0) return startDiff
+    const endDiff = toMinutes(a.endsAt) - toMinutes(b.endsAt)
+    if (endDiff !== 0) return endDiff
+    return a.sortOrder - b.sortOrder
+  })
+
+  const dayCounters: Record<number, number> = {}
+  return sorted.map((item) => {
+    dayCounters[item.dayIndex] = (dayCounters[item.dayIndex] || 0) + 1
+    return { ...item, sortOrder: dayCounters[item.dayIndex] }
+  })
+}
+
 const sanitizeCostInput = (raw: string): string => {
   const digitsAndDots = raw.replace(/[^0-9.]/g, '')
   const firstDot = digitsAndDots.indexOf('.')
@@ -106,7 +130,7 @@ export const CreateTripScreen: React.FC = () => {
       
       const existingItems = t.itinerary?.items || t.items || []
       if (existingItems.length > 0) {
-        setItems(existingItems.map((item: any) => ({
+        setItems(sortItemsChronologically(existingItems.map((item: any) => ({
           id: item.itmId || `item_${Date.now()}_${Math.random()}`,
           itmId: item.itmId,
           dayIndex: item.dayIndex || 1,
@@ -119,7 +143,7 @@ export const CreateTripScreen: React.FC = () => {
           cost: sanitizeCostInput(String(item.cost ?? '0.00')) || '0.00',
           currency: item.currency || 'INR',
           isExpanded: false
-        })))
+        }))))
       }
       setPhase(2)
     }).catch(() => null)
@@ -229,7 +253,11 @@ export const CreateTripScreen: React.FC = () => {
       currency: 'INR',
       isExpanded: true,
     }
-    setItems((prev) => [...prev, newSlot])
+    setItems((prev) => sortItemsChronologically([...prev, newSlot]))
+  }
+
+  const handleSortSlots = () => {
+    setItems((prev) => sortItemsChronologically(prev))
   }
 
   const handleToggleExpand = (id: string) => {
@@ -296,7 +324,10 @@ export const CreateTripScreen: React.FC = () => {
       return
     }
 
-    const sanitizedItems = items.map((item) => {
+    const orderedItems = sortItemsChronologically(items)
+    setItems(orderedItems)
+
+    const sanitizedItems = orderedItems.map((item) => {
       const cleaned = sanitizeCostInput(String(item.cost ?? ''))
       const numeric = cleaned && cleaned !== '.' ? cleaned : '0.00'
       return {
@@ -636,6 +667,7 @@ export const CreateTripScreen: React.FC = () => {
                               type="time"
                               value={item.startsAt}
                               onChange={(e) => handleUpdateSlot(item.id, 'startsAt', e.target.value)}
+                              onBlur={handleSortSlots}
                               className="bg-paper border border-slate-light rounded-[6px] px-2 py-1 font-mono text-xs text-ink outline-none focus:border-route w-20"
                             />
                             <span className="font-mono text-xs text-slate">&ndash;</span>
@@ -643,6 +675,7 @@ export const CreateTripScreen: React.FC = () => {
                               type="time"
                               value={item.endsAt}
                               onChange={(e) => handleUpdateSlot(item.id, 'endsAt', e.target.value)}
+                              onBlur={handleSortSlots}
                               className="bg-paper border border-slate-light rounded-[6px] px-2 py-1 font-mono text-xs text-ink outline-none focus:border-route w-20"
                             />
 

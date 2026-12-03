@@ -114,6 +114,7 @@ export default function App() {
             <Route path="/create-trip" element={<ProtectedRoute><CreateTripScreen /></ProtectedRoute>} />
             <Route path="/trips/:trpId/preview" element={<ProtectedRoute><TripPreviewScreen /></ProtectedRoute>} />
             <Route path="/trips/:trpId" element={<ProtectedRoute><TripHomeScreen /></ProtectedRoute>} />
+            <Route path="/trips/:trpId/branches" element={<ProtectedRoute><BranchViewScreen /></ProtectedRoute>} />
             <Route path="/trips/:trpId/branches/:itmId" element={<ProtectedRoute><BranchViewScreen /></ProtectedRoute>} />
             <Route path="/trips/:trpId/resolved" element={<ProtectedRoute><ResolvedItineraryScreen /></ProtectedRoute>} />
             <Route path="/trips/:trpId/chat" element={<ProtectedRoute><TripChatScreen /></ProtectedRoute>} />

@@ -3,7 +3,7 @@ from decimal import Decimal, InvalidOperation
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from ..database import get_db
-from ..models import User, Trip, TripMember, Itinerary, ItineraryItem, SlotConsensus, JoinRequest, TripInviteCode, TripChatMessage, ChatMessageReply, Photo, City
+from ..models import User, Trip, TripMember, Itinerary, ItineraryItem, SlotConsensus, RevisionHistory, JoinRequest, TripInviteCode, TripChatMessage, ChatMessageReply, Photo, City
 from ..schemas.trip import (
     CreateTripPhase1Input, AddItineraryItemsInput, TripUpdateInput, TripResponse,
     JoinRequestInput, JoinRequestResponse, JoinByCodeInput, ChatMessageInput, PhotoCreateInput
@@ -176,16 +176,34 @@ async def add_itinerary_items(
         for row_id, row in existing_by_id.items():
             if row_id not in kept_ids:
                 db.query(SlotConsensus).filter(SlotConsensus.item_id == row_id).delete()
+                db.query(RevisionHistory).filter(RevisionHistory.item_id == row_id).delete()
                 db.delete(row)
 
-    created_items = []
+    # Sort items chronologically per day before persisting & assign sequential sort_order
+    paired = []
     for item_input, cost_val in zip(body.items, parsed_costs):
+        parsed_start = parse_time(item_input.startsAt, trip.start_date, item_input.dayIndex)
+        parsed_end = parse_time(item_input.endsAt, trip.start_date, item_input.dayIndex)
+        paired.append((item_input, cost_val, parsed_start, parsed_end))
+
+    paired.sort(key=lambda entry: (
+        entry[0].dayIndex,
+        entry[2] or datetime.max,
+        entry[3] or datetime.max,
+        entry[0].sortOrder,
+    ))
+
+    day_sort_counters: dict[int, int] = {}
+    created_items = []
+    for item_input, cost_val, parsed_start, parsed_end in paired:
+        day_sort_counters[item_input.dayIndex] = day_sort_counters.get(item_input.dayIndex, 0) + 1
+        seq_order = day_sort_counters[item_input.dayIndex]
         if body.replace and item_input.itmId and item_input.itmId in existing_by_id:
             item = existing_by_id[item_input.itmId]
             item.day_index = item_input.dayIndex
-            item.sort_order = item_input.sortOrder
-            item.starts_at = parse_time(item_input.startsAt, trip.start_date, item_input.dayIndex)
-            item.ends_at = parse_time(item_input.endsAt, trip.start_date, item_input.dayIndex)
+            item.sort_order = seq_order
+            item.starts_at = parsed_start
+            item.ends_at = parsed_end
             item.item_type = item_input.entityType or "free"
             item.entity_type = item_input.entityType
             item.entity_id = item_input.entityId
@@ -193,6 +211,30 @@ async def add_itinerary_items(
             item.cost = cost_val
             item.currency = item_input.currency
             item.explanation = item_input.description
+            init_rev = db.query(RevisionHistory).filter(
+                RevisionHistory.item_id == item.item_id,
+                RevisionHistory.version_number == 0,
+            ).first()
+            if not init_rev and item.status != "confirmed":
+                db.add(RevisionHistory(
+                    revision_id=generate_id("rev_"),
+                    item_id=item.item_id,
+                    version_number=0,
+                    snapshot_data={
+                        "title": item_input.title,
+                        "description": item_input.description or "",
+                        "cost": money.format_money_to_string(cost_val),
+                        "currency": item_input.currency or "INR",
+                    },
+                    created_by=current_user.user_id,
+                ))
+            elif init_rev and item.status != "confirmed":
+                init_rev.snapshot_data = {
+                    "title": item_input.title,
+                    "description": item_input.description or "",
+                    "cost": money.format_money_to_string(cost_val),
+                    "currency": item_input.currency or "INR",
+                }
             created_items.append(item)
             continue
 
@@ -201,9 +243,9 @@ async def add_itinerary_items(
             item_id=item_id,
             itinerary_id=itinerary.itinerary_id,
             day_index=item_input.dayIndex,
-            sort_order=item_input.sortOrder,
-            starts_at=parse_time(item_input.startsAt, trip.start_date, item_input.dayIndex),
-            ends_at=parse_time(item_input.endsAt, trip.start_date, item_input.dayIndex),
+            sort_order=seq_order,
+            starts_at=parsed_start,
+            ends_at=parsed_end,
             item_type=item_input.entityType or "free",
             entity_type=item_input.entityType,
             entity_id=item_input.entityId,
@@ -228,6 +270,20 @@ async def add_itinerary_items(
             consensus_cycle=1,
         )
         db.add(slot_consensus)
+
+        # Save immutable initial plan snapshot (version_number=0)
+        db.add(RevisionHistory(
+            revision_id=generate_id("rev_"),
+            item_id=item_id,
+            version_number=0,
+            snapshot_data={
+                "title": item_input.title,
+                "description": item_input.description or "",
+                "cost": money.format_money_to_string(cost_val),
+                "currency": item_input.currency or "INR",
+            },
+            created_by=current_user.user_id,
+        ))
         created_items.append(item)
 
     if body.publish is True and trip.status == "draft":
@@ -334,9 +390,28 @@ async def get_trip(
     
     items_data = []
     if itinerary:
-        items = db.query(ItineraryItem).filter(ItineraryItem.itinerary_id == itinerary.itinerary_id).all()
+        items = (
+            db.query(ItineraryItem)
+            .filter(ItineraryItem.itinerary_id == itinerary.itinerary_id)
+            .order_by(ItineraryItem.day_index.asc(), ItineraryItem.starts_at.asc(), ItineraryItem.sort_order.asc())
+            .all()
+        )
         for item in items:
             consensus = db.query(SlotConsensus).filter(SlotConsensus.item_id == item.item_id).first()
+            init_rev = db.query(RevisionHistory).filter(
+                RevisionHistory.item_id == item.item_id,
+                RevisionHistory.version_number == 0,
+            ).first()
+            initial_plan = (
+                init_rev.snapshot_data
+                if init_rev and isinstance(init_rev.snapshot_data, dict)
+                else {
+                    "title": item.title,
+                    "description": item.explanation or "",
+                    "cost": money.format_money_to_string(item.cost),
+                    "currency": item.currency or "INR",
+                }
+            )
             items_data.append({
                 "itmId": item.item_id,
                 "dayIndex": item.day_index,
@@ -352,6 +427,7 @@ async def get_trip(
                 "status": item.status,
                 "slotStatus": consensus.slot_status if consensus else "EMPTY",
                 "currentRound": consensus.current_round if consensus else 1,
+                "initialPlan": initial_plan,
             })
             
     invite_link = None if trip.status == "draft" else f"https://wandermatch.vercel.app/trips/{trip.trip_id}/preview"

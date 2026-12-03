@@ -1,6 +1,5 @@
 import type { Trip } from '../types/trip'
 import type { Proposal } from '../types/proposal'
-import type { Vote } from '../types/vote'
 import type { Branch } from '../types/branch'
 
 const BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'
@@ -47,6 +46,7 @@ export interface CreateTripInput {
 export interface CreateProposalInput {
   itmId: string
   trpId: string
+  usrId?: string
   title: string
   rationale: string // field name is rationale NOT description
   entityType: string
@@ -62,16 +62,38 @@ export interface CastVoteInput {
   comment: string | null
 }
 
+export interface TripProposalRecord {
+  prpId: string
+  itmId: string
+  dayIndex: number
+  slotTitle: string
+  title: string
+  rationale: string
+  action: string
+  isAiSuggestion: boolean
+  costDelta: number
+  currency: string
+  status: string
+  proposedByUserId: string
+  proposedByName: string
+  closesAt: string | null
+  yesVotes: number
+  noVotes: number
+  votes: Array<{ userId: string; value: 'yes' | 'no'; comment: string | null }>
+  createdAt: string | null
+}
+
 export interface ReconcileResult {
-  action: 'BLENDED' | 'BRANCHED'
-  blendedPlan?: {
-    title: string
-    rationale: string
-    costDelta: string
-    currency: string
-    constraintStatus: 'satisfied' | 'regenerated'
-  }
-  currentRound?: number
+  mode?: string
+  round?: number
+  compromise_title?: string
+  rationale?: string
+  whatHappened?: string
+  concernsRemain?: string
+  recommendation?: string
+  status?: string
+  closes_at?: string
+  proposal_id?: string
 }
 
 export interface ReplyPreview {
@@ -129,32 +151,75 @@ export async function createTrip(
 export async function createProposal(
   body: CreateProposalInput,
   getToken: () => Promise<string | null>
-): Promise<Proposal & { status?: string }> {
+): Promise<Omit<Proposal, 'status'> & { status?: string; prpId?: string }> {
   return apiFetch('/api/proposals', {
     method: 'POST',
-    body: JSON.stringify(body),
+    body: JSON.stringify({
+      itm_id: body.itmId,
+      proposed_by_user_id: body.usrId || null,
+      title: body.title,
+      rationale: body.rationale,
+      cost_delta: parseFloat(body.costDelta || '0') || 0,
+      currency: body.currency || 'INR',
+    }),
   }, getToken)
+}
+
+// GET all proposals + votes for a trip
+export async function getTripProposals(
+  trpId: string,
+  getToken: () => Promise<string | null>
+): Promise<TripProposalRecord[]> {
+  return apiFetch<TripProposalRecord[]>(`/api/trips/${trpId}/proposals`, {}, getToken)
 }
 
 // POST cast vote
 export async function castVote(
   body: CastVoteInput,
   getToken: () => Promise<string | null>
-): Promise<Vote> {
-  return apiFetch<Vote>('/api/votes', {
+): Promise<any> {
+  return apiFetch('/api/votes', {
     method: 'POST',
-    body: JSON.stringify(body),
+    body: JSON.stringify({
+      prp_id: body.prpId,
+      user_id: body.usrId,
+      value: body.value,
+      comment: body.comment,
+    }),
   }, getToken)
 }
 
-// POST consensus reconcile
+// POST consensus reconcile (AI Concierge)
 export async function reconcile(
-  prpId: string,
+  params: { prpId?: string; itmId?: string; usrId?: string } | string,
   getToken: () => Promise<string | null>
 ): Promise<ReconcileResult> {
+  const payload =
+    typeof params === 'string'
+      ? { prp_id: params }
+      : {
+          prp_id: params.prpId || null,
+          itm_id: params.itmId || null,
+          user_id: params.usrId || null,
+        }
   return apiFetch<ReconcileResult>('/api/consensus/reconcile', {
     method: 'POST',
-    body: JSON.stringify({ prpId }),
+    body: JSON.stringify(payload),
+  }, getToken)
+}
+
+// POST accept/lock-in proposal
+export async function acceptProposal(
+  body: { itmId: string; proposalId: string; usrId?: string },
+  getToken: () => Promise<string | null>
+): Promise<{ status: string; itm_id: string; title: string }> {
+  return apiFetch('/api/consensus/accept', {
+    method: 'POST',
+    body: JSON.stringify({
+      itm_id: body.itmId,
+      proposal_id: body.proposalId,
+      user_id: body.usrId || null,
+    }),
   }, getToken)
 }
 

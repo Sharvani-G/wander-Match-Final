@@ -11,7 +11,8 @@ export interface ProposeActivityModalProps {
   onClose: () => void
   trpId: string
   itmId?: string
-  onSuccess?: () => void
+  slotOptions?: Array<{ itmId: string; title: string; dayIndex: number }>
+  onSuccess?: (targetItmId: string) => void
 }
 
 export const ProposeActivityModal: React.FC<ProposeActivityModalProps> = ({
@@ -19,25 +20,39 @@ export const ProposeActivityModal: React.FC<ProposeActivityModalProps> = ({
   onClose,
   trpId,
   itmId,
+  slotOptions,
   onSuccess,
 }) => {
   const { addToast } = useTripContext()
-  const { getToken } = useAuthContext()
+  const { getToken, currentUser } = useAuthContext()
 
+  const [selectedItmId, setSelectedItmId] = useState(itmId || slotOptions?.[0]?.itmId || '')
   const [title, setTitle] = useState('')
   const [rationale, setRationale] = useState('') // REQUIRED LABEL: Rationale
   const [entityType, setEntityType] = useState('poi')
   const [entityId, setEntityId] = useState('')
-  const [costDelta, setCostDelta] = useState('1200.00') // MUST BE STRING
+  const [costDelta, setCostDelta] = useState('0.00') // MUST BE STRING
   const [currency, setCurrency] = useState('INR')
   const [isSubmitting, setIsSubmitting] = useState(false)
 
+  React.useEffect(() => {
+    if (isOpen) {
+      setSelectedItmId(itmId || slotOptions?.[0]?.itmId || '')
+    }
+  }, [isOpen, itmId, slotOptions])
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
+    const targetItmId = selectedItmId || itmId || ''
+    if (!targetItmId) {
+      addToast('Please select an itinerary time slot first (or add an activity in Plan).', 'conflict')
+      return
+    }
 
     const body = {
-      itmId: itmId || 'itm_b3',
+      itmId: targetItmId,
       trpId,
+      usrId: currentUser?.usrId,
       title,
       rationale, // field name is rationale
       entityType,
@@ -48,10 +63,7 @@ export const ProposeActivityModal: React.FC<ProposeActivityModalProps> = ({
 
     setIsSubmitting(true)
     try {
-      const res = await createProposal(body, getToken).catch(() => {
-        // Fallback for demo mode
-        return { status: 'SUCCESS', prpId: `prp_${Date.now()}` } as any
-      })
+      const res = await createProposal(body, getToken)
 
       if (res && res.status === 'QUEUED') {
         addToast(
@@ -59,10 +71,14 @@ export const ProposeActivityModal: React.FC<ProposeActivityModalProps> = ({
           'info'
         )
       } else {
-        addToast('Proposal submitted successfully!', 'success')
+        addToast('Proposal submitted! Added to Propose & Resolve.', 'success')
       }
 
-      if (onSuccess) onSuccess()
+      setTitle('')
+      setRationale('')
+      setEntityId('')
+      setCostDelta('0.00')
+      if (onSuccess) onSuccess(targetItmId)
       onClose()
     } catch (err: any) {
       addToast(err.message || 'Failed to submit proposal', 'conflict')
@@ -74,6 +90,22 @@ export const ProposeActivityModal: React.FC<ProposeActivityModalProps> = ({
   return (
     <Modal isOpen={isOpen} onClose={onClose} title="Propose Activity">
       <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+        {slotOptions && slotOptions.length > 0 && !itmId && (
+          <div className="flex flex-col gap-1">
+            <label className="text-xs font-medium text-slate font-sans">Target Itinerary Slot</label>
+            <select
+              value={selectedItmId}
+              onChange={(e) => setSelectedItmId(e.target.value)}
+              className="bg-paper border border-slate-light rounded-[8px] px-3 py-2 text-sm text-ink font-sans outline-none min-h-[44px]"
+            >
+              {slotOptions.map((s) => (
+                <option key={s.itmId} value={s.itmId}>
+                  Day {s.dayIndex} — {s.title}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
         <Input
           label="Title"
           value={title}

@@ -70,7 +70,7 @@ export const GlobalTopHeader: React.FC<GlobalTopHeaderProps> = ({
               Plan
             </Link>
             <Link
-              to={`/trips/${trpId}/branches/itm_b4`}
+              to={`/trips/${trpId}/branches`}
               className={`font-sans text-sm sm:text-base font-semibold transition-all py-1 border-b-2 ${
                 location.pathname.includes('/branches')
                   ? 'border-route text-route'

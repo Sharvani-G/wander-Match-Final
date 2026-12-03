@@ -32,6 +32,12 @@ export interface ItineraryItem {
   currentRound?: number
   consensusCycle?: number
   activeProposal?: Proposal
+  initialPlan?: {
+    title: string
+    description?: string
+    cost: string
+    currency?: string
+  }
 }
 
 export interface Itinerary {

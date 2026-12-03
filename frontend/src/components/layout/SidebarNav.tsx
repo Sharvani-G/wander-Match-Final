@@ -84,7 +84,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
 
           {/* 2. Parallel Branches */}
           <Link
-            to={`/trips/${trpId}/branches/itm_b4`}
+            to={`/trips/${trpId}/branches`}
             onClick={onCloseMobile}
             className={`flex items-center gap-3 px-3 py-2.5 rounded-[8px] font-sans text-sm font-medium transition-all min-h-[40px] ${
               location.pathname.includes('/branches')
