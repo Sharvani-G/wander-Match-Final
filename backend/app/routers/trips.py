@@ -1,9 +1,11 @@
+import os
+import re
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from sqlalchemy.orm import Session
 from ..database import get_db
-from ..models import User, Trip, TripMember, Itinerary, ItineraryItem, SlotConsensus, RevisionHistory, JoinRequest, TripInviteCode, TripChatMessage, ChatMessageReply, Photo, City
+from ..models import User, Trip, TripMember, Itinerary, ItineraryItem, SlotConsensus, RevisionHistory, JoinRequest, TripInviteCode, TripChatMessage, ChatMessageReply, ChatMessageAttachment, Photo, City
 from ..schemas.trip import (
     CreateTripPhase1Input, AddItineraryItemsInput, TripUpdateInput, TripResponse,
     JoinRequestInput, JoinRequestResponse, JoinByCodeInput, ChatMessageInput, PhotoCreateInput
@@ -1078,6 +1080,49 @@ async def join_trip_by_code(
 # TRIP CHAT ENDPOINTS
 # ==================================================
 
+CHAT_UPLOAD_DIR = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "..", "static", "uploads", "chat")
+)
+MAX_CHAT_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MB
+
+
+@router.post("/api/trips/{trip_id}/chat/upload")
+async def upload_chat_attachment(
+    trip_id: str,
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Upload a file attachment for trip chat and return its static URL and metadata."""
+    trip = db.query(Trip).filter(Trip.trip_id == trip_id).first()
+    if not trip:
+        raise HTTPException(status_code=404, detail="Trip not found")
+
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="No file selected")
+
+    contents = await file.read()
+    if not contents:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty")
+    if len(contents) > MAX_CHAT_UPLOAD_BYTES:
+        raise HTTPException(status_code=400, detail="File size must be 15 MB or smaller")
+
+    os.makedirs(CHAT_UPLOAD_DIR, exist_ok=True)
+    orig_name = os.path.basename(file.filename)
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", orig_name) or "attachment"
+    stored_name = f"{generate_id('att_')}_{safe_name}"
+    dest_path = os.path.join(CHAT_UPLOAD_DIR, stored_name)
+    with open(dest_path, "wb") as f:
+        f.write(contents)
+
+    return {
+        "fileName": orig_name,
+        "fileUrl": f"/static/uploads/chat/{stored_name}",
+        "mimeType": file.content_type or "application/octet-stream",
+        "fileSize": len(contents),
+    }
+
+
 @router.get("/api/trips/{trip_id}/chat")
 async def get_trip_chat_messages(
     trip_id: str,
@@ -1095,14 +1140,18 @@ async def get_trip_chat_messages(
 
     msg_ids = [m.message_id for m in messages]
     replies_by_msg_id = {}
+    attachments_by_msg_id = {}
     if msg_ids:
         reply_rows = db.query(ChatMessageReply).filter(ChatMessageReply.message_id.in_(msg_ids)).all()
         replies_by_msg_id = {r.message_id: r for r in reply_rows}
+        att_rows = db.query(ChatMessageAttachment).filter(ChatMessageAttachment.message_id.in_(msg_ids)).all()
+        attachments_by_msg_id = {a.message_id: a for a in att_rows}
 
     result = []
     for msg in messages:
         sender = db.query(User).filter(User.user_id == msg.user_id).first()
         reply_row = replies_by_msg_id.get(msg.message_id)
+        att_row = attachments_by_msg_id.get(msg.message_id)
         result.append({
             "messageId": msg.message_id,
             "tripId": msg.trip_id,
@@ -1117,6 +1166,12 @@ async def get_trip_chat_messages(
                 "senderName": reply_row.reply_to_sender,
                 "content": reply_row.reply_to_content,
             } if reply_row else None,
+            "attachment": {
+                "fileName": att_row.file_name,
+                "fileUrl": att_row.file_url,
+                "mimeType": att_row.mime_type,
+                "fileSize": att_row.file_size,
+            } if att_row else None,
             "createdAt": str(msg.created_at)
         })
     return result
@@ -1133,15 +1188,16 @@ async def post_trip_chat_message(
     if not trip:
         raise HTTPException(status_code=404, detail="Trip not found")
 
-    if not body.content or not body.content.strip():
-        raise HTTPException(status_code=400, detail="Message content cannot be empty")
+    clean_content = (body.content or "").strip()
+    if not clean_content and not body.attachment:
+        raise HTTPException(status_code=400, detail="Message content or attachment is required")
 
     msg_id = generate_id("msg_")
     msg = TripChatMessage(
         message_id=msg_id,
         trip_id=trip_id,
         user_id=current_user.user_id,
-        content=body.content.strip(),
+        content=clean_content,
         is_proposal=body.isProposal,
         proposal_ref_id=body.proposalRefId,
     )
@@ -1156,7 +1212,7 @@ async def post_trip_chat_message(
         if ref_msg:
             ref_sender = db.query(User).filter(User.user_id == ref_msg.user_id).first()
             r_sender = ref_sender.display_name if ref_sender else (body.replyToSender or "Member")
-            r_content = ref_msg.content
+            r_content = ref_msg.content or "Attachment"
         else:
             r_sender = body.replyToSender or "Member"
             r_content = body.replyToContent or ""
@@ -1174,6 +1230,25 @@ async def post_trip_chat_message(
             "content": r_content,
         }
 
+    attachment_payload = None
+    if body.attachment:
+        att_id = generate_id("att_")
+        att_row = ChatMessageAttachment(
+            attachment_id=att_id,
+            message_id=msg_id,
+            file_name=body.attachment.fileName,
+            file_url=body.attachment.fileUrl,
+            mime_type=body.attachment.mimeType,
+            file_size=body.attachment.fileSize,
+        )
+        db.add(att_row)
+        attachment_payload = {
+            "fileName": att_row.file_name,
+            "fileUrl": att_row.file_url,
+            "mimeType": att_row.mime_type,
+            "fileSize": att_row.file_size,
+        }
+
     db.commit()
     db.refresh(msg)
 
@@ -1187,6 +1262,7 @@ async def post_trip_chat_message(
         "isProposal": msg.is_proposal,
         "proposalRefId": msg.proposal_ref_id,
         "replyTo": reply_payload,
+        "attachment": attachment_payload,
         "createdAt": str(msg.created_at)
     }
 

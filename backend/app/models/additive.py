@@ -121,3 +121,14 @@ class ChatMessageReply(Base):
     reply_to_sender = Column(Text, nullable=False)
     reply_to_content = Column(Text, nullable=False)
 
+
+class ChatMessageAttachment(Base):
+    __tablename__ = 'chat_message_attachments'
+    attachment_id = Column(Text, primary_key=True)  # att_ prefixed
+    message_id = Column(Text, ForeignKey('trip_chat_messages.message_id'), nullable=False)
+    file_name = Column(Text, nullable=False)
+    file_url = Column(Text, nullable=False)
+    mime_type = Column(String(120), nullable=True)
+    file_size = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+

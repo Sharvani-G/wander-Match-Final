@@ -74,6 +74,7 @@ export interface TripProposalRecord {
   costDelta: number
   currency: string
   status: string
+  isFrozen?: boolean
   proposedByUserId: string
   proposedByName: string
   closesAt: string | null
@@ -102,6 +103,13 @@ export interface ReplyPreview {
   content: string
 }
 
+export interface ChatAttachment {
+  fileName: string
+  fileUrl: string
+  mimeType?: string | null
+  fileSize?: number | null
+}
+
 export interface ChatMessage {
   msgId: string
   trpId: string
@@ -111,6 +119,7 @@ export interface ChatMessage {
   sentAt: string
   proposalId?: string
   replyTo?: ReplyPreview | null
+  attachment?: ChatAttachment | null
 }
 
 export interface SendMessageInput {
@@ -119,6 +128,7 @@ export interface SendMessageInput {
   replyToMessageId?: string
   replyToSender?: string
   replyToContent?: string
+  attachment?: ChatAttachment | null
 }
 
 export interface ProposeChatResult {
@@ -263,7 +273,27 @@ function normalizeChatMessage(raw: any): ChatMessage {
     sentAt: raw.sentAt || raw.createdAt || new Date().toISOString(),
     proposalId: raw.proposalId || raw.proposalRefId || undefined,
     replyTo: raw.replyTo || null,
+    attachment: raw.attachment || null,
   }
+}
+
+export function resolveBackendUrl(path?: string | null): string {
+  if (!path) return ''
+  if (path.startsWith('http://') || path.startsWith('https://')) return path
+  return `${BASE}${path.startsWith('/') ? path : `/${path}`}`
+}
+
+export async function uploadChatAttachment(
+  trpId: string,
+  file: File,
+  getToken: () => Promise<string | null>
+): Promise<ChatAttachment> {
+  const formData = new FormData()
+  formData.append('file', file)
+  return apiFetch<ChatAttachment>(`/api/trips/${trpId}/chat/upload`, {
+    method: 'POST',
+    body: formData,
+  }, getToken)
 }
 
 // GET chat messages
@@ -288,6 +318,7 @@ export async function sendChatMessage(
       replyToMessageId: body.replyToMessageId || null,
       replyToSender: body.replyToSender || null,
       replyToContent: body.replyToContent || null,
+      attachment: body.attachment || null,
     }),
   }, getToken)
   return normalizeChatMessage(raw)

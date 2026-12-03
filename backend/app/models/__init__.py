@@ -5,5 +5,5 @@ from .provided import (
 from .additive import (
     JoinRequest, SlotConsensus, Branch, BranchMember, RevisionHistory,
     TripChatMessage, FaceProfile, Photo, PhotoPerson, TripInviteCode, LocalCredential,
-    ChatMessageReply
+    ChatMessageReply, ChatMessageAttachment
 )

@@ -15,7 +15,22 @@ import {
   type TripProposalRecord,
 } from '../lib/api'
 import type { ItineraryItem } from '../types/trip'
-import { Users, Clock, XCircle, CheckCircle2, Bot, Sparkles, Check } from 'lucide-react'
+import { Users, Clock, XCircle, CheckCircle2, Bot, Sparkles, Check, Lock } from 'lucide-react'
+
+const formatCountdown = (closesAt: string | null | undefined, nowMs: number) => {
+  if (!closesAt) return { remainingMs: null as number | null, label: '', isExpired: false }
+  const targetMs = new Date(closesAt).getTime()
+  if (isNaN(targetMs)) return { remainingMs: null as number | null, label: '', isExpired: false }
+  const diff = Math.max(0, targetMs - nowMs)
+  const totalSec = Math.floor(diff / 1000)
+  const mins = Math.floor(totalSec / 60)
+  const secs = totalSec % 60
+  return {
+    remainingMs: diff,
+    label: `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`,
+    isExpired: diff <= 0,
+  }
+}
 
 const formatSlotTime = (slot?: ItineraryItem | null): string => {
   if (!slot) return ''
@@ -47,6 +62,15 @@ export const BranchViewScreen: React.FC = () => {
   const [noCommentTarget, setNoCommentTarget] = useState<string | null>(null)
   const [noCommentText, setNoCommentText] = useState('')
   const [aiAnalysis, setAiAnalysis] = useState<ReconcileResult | null>(null)
+  const [nowMs, setNowMs] = useState(() => Date.now())
+  const syncedExpiredRef = React.useRef<Set<string>>(new Set())
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setNowMs(Date.now())
+    }, 1000)
+    return () => window.clearInterval(id)
+  }, [])
 
   const loadData = useCallback(async () => {
     if (!trpId) return
@@ -174,17 +198,21 @@ export const BranchViewScreen: React.FC = () => {
     }
   }
 
-  const handleAskAiConcierge = async () => {
+  const handleAskAiConcierge = async (targetPrpId?: string) => {
     if (!selectedSlot) {
       addToast('Add at least one itinerary activity in Plan first.', 'conflict')
       return
     }
     setIsReconciling(true)
     try {
-      const latestProposal = slotProposals.find((p) => !p.isAiSuggestion) || slotProposals[0]
+      const objectedProposal = [...slotProposals].reverse().find((p) => p.noVotes > 0)
+      const fallbackProposal =
+        objectedProposal ||
+        [...slotProposals].reverse().find((p) => !p.isAiSuggestion) ||
+        slotProposals[slotProposals.length - 1]
       const res = await reconcile(
         {
-          prpId: latestProposal?.prpId,
+          prpId: targetPrpId || fallbackProposal?.prpId,
           itmId: selectedSlot.itmId,
           usrId: currentUser?.usrId,
         },
@@ -273,7 +301,28 @@ export const BranchViewScreen: React.FC = () => {
 
   const memberCount = trip?.members?.length || 1
   const tripTitle = trip?.title || 'Propose & Resolve'
-  const activeTimerClose = slotProposals.find((p) => p.closesAt && p.status === 'open')?.closesAt
+
+  const activeOpenTimers = slotProposals
+    .filter((p) => p.status === 'open' && p.closesAt)
+    .map((p) => ({ prpId: p.prpId, closesAt: p.closesAt!, ...formatCountdown(p.closesAt, nowMs) }))
+
+  const activeRunningTimer = activeOpenTimers.find((t) => !t.isExpired)
+  const hasAnyFrozenProposal =
+    slotProposals.length > 0 &&
+    slotProposals.some((p) => p.isFrozen || p.status === 'expired' || formatCountdown(p.closesAt, nowMs).isExpired)
+
+  // Sync backend status once when a proposal's 10-minute timer reaches 00:00
+  useEffect(() => {
+    const newlyExpired = slotProposals.filter((p) => {
+      if (p.status !== 'open' || !p.closesAt) return false
+      if (syncedExpiredRef.current.has(p.prpId)) return false
+      return formatCountdown(p.closesAt, nowMs).isExpired
+    })
+    if (newlyExpired.length > 0) {
+      newlyExpired.forEach((p) => syncedExpiredRef.current.add(p.prpId))
+      loadData()
+    }
+  }, [nowMs, slotProposals, loadData])
 
   return (
     <PageWrapper trpId={trpId} tripTitle={tripTitle}>
@@ -366,12 +415,28 @@ export const BranchViewScreen: React.FC = () => {
                 : `No alternatives proposed yet for "${selectedSlot?.title || 'this slot'}"`}
             </span>
           </div>
-          <div className="bg-amber-100 border border-amber-300 text-amber-900 font-mono text-xs font-bold px-3 py-1 rounded-full flex items-center gap-1">
-            <Clock className="w-3.5 h-3.5 text-amber-700" />
+          <div
+            className={`font-mono text-xs font-bold px-3 py-1 rounded-full flex items-center gap-1.5 border ${
+              activeRunningTimer
+                ? 'bg-amber-100 border-amber-300 text-amber-900'
+                : hasAnyFrozenProposal
+                  ? 'bg-rose-50 border-rose-200 text-rose-700'
+                  : 'bg-amber-100 border-amber-300 text-amber-900'
+            }`}
+          >
+            {activeRunningTimer ? (
+              <Clock className="w-3.5 h-3.5 text-amber-700" />
+            ) : hasAnyFrozenProposal ? (
+              <Lock className="w-3.5 h-3.5 text-rose-600" />
+            ) : (
+              <Clock className="w-3.5 h-3.5 text-amber-700" />
+            )}
             <span>
-              {activeTimerClose
-                ? `Dissent timer active (ends ${new Date(activeTimerClose).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`
-                : `Round ${liveSummary.round} • ${trip?.mode || 'Mode NA'}`}
+              {activeRunningTimer
+                ? `Voting ends in ${activeRunningTimer.label}`
+                : hasAnyFrozenProposal
+                  ? 'Voting Frozen (10:00 ended)'
+                  : `Round ${liveSummary.round} • ${trip?.mode || 'Mode NA'}`}
             </span>
           </div>
         </div>
@@ -460,14 +525,26 @@ export const BranchViewScreen: React.FC = () => {
               const myVote = currentUser?.usrId
                 ? prop.votes.find((v) => v.userId === currentUser.usrId)?.value
                 : undefined
-              const isConfirmed = prop.status === 'accepted'
-              const isAskingNoReason = noCommentTarget === prop.prpId
+              const isConfirmed = prop.status === 'accepted' && prop.noVotes === 0
+              const hasObjection = prop.noVotes > 0
+              const noReasonsList = prop.votes
+                .filter((v) => v.value === 'no' && v.comment)
+                .map((v) => v.comment)
+              const countdown = formatCountdown(prop.closesAt, nowMs)
+              const isFrozen =
+                !isConfirmed &&
+                (Boolean(prop.isFrozen) || prop.status === 'expired' || countdown.isExpired)
+              const isAskingNoReason = !isFrozen && noCommentTarget === prop.prpId
 
               return (
                 <div
                   key={prop.prpId}
                   className={`bg-card border rounded-[12px] overflow-hidden shadow-xs flex flex-col justify-between transition-all ${
-                    isConfirmed ? 'border-emerald-500 ring-1 ring-emerald-400' : 'border-slate-light hover:border-route'
+                    isConfirmed
+                      ? 'border-emerald-500 ring-1 ring-emerald-400'
+                      : isFrozen
+                        ? 'border-slate-light opacity-90'
+                        : 'border-slate-light hover:border-route'
                   }`}
                 >
                   <div className="p-5 flex flex-col gap-3">
@@ -481,12 +558,35 @@ export const BranchViewScreen: React.FC = () => {
                       >
                         {prop.isAiSuggestion ? 'AI SUGGESTION' : 'MEMBER PROPOSAL'}
                       </span>
-                      <span className="font-mono text-[10px] text-slate truncate">
+                      {!isConfirmed && prop.closesAt && (
+                        <span
+                          className={`font-mono text-[10px] font-bold px-2 py-0.5 rounded-full flex items-center gap-1 ${
+                            isFrozen
+                              ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                              : 'bg-amber-100 text-amber-900 border border-amber-300'
+                          }`}
+                        >
+                          {isFrozen ? (
+                            <>
+                              <Lock className="w-3 h-3" />
+                              <span>Voting Frozen</span>
+                            </>
+                          ) : (
+                            <>
+                              <Clock className="w-3 h-3" />
+                              <span>{countdown.label}</span>
+                            </>
+                          )}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 -mt-1">
+                      <h3 className="font-serif text-lg font-bold text-ink">{prop.title}</h3>
+                      <span className="font-mono text-[10px] text-slate shrink-0">
                         by {prop.proposedByName}
                       </span>
                     </div>
-
-                    <h3 className="font-serif text-lg font-bold text-ink">{prop.title}</h3>
 
                     <div>
                       <span className="font-mono text-[10px] text-slate font-bold uppercase block mb-0.5">
@@ -506,9 +606,16 @@ export const BranchViewScreen: React.FC = () => {
                         <strong className="text-clay">{prop.noVotes} No</strong>
                       </span>
                     </div>
+
+                    {noReasonsList.length > 0 && (
+                      <div className="bg-rose-50/70 border border-rose-200 rounded-[8px] px-2.5 py-2 text-[11px] font-sans text-rose-800">
+                        <strong className="font-mono uppercase text-[10px]">Objection:</strong>{' '}
+                        {noReasonsList.join(' • ')}
+                      </div>
+                    )}
                   </div>
 
-                  {/* Vote Buttons + Dissent Reason + Lock-in */}
+                  {/* Vote Buttons + Dissent Reason + Lock-in / Rethink */}
                   <div className="p-4 pt-0 flex flex-col gap-2">
                     {isAskingNoReason && (
                       <div className="bg-paper border border-slate-light rounded-[8px] p-2.5 flex flex-col gap-2">
@@ -516,9 +623,15 @@ export const BranchViewScreen: React.FC = () => {
                           type="text"
                           value={noCommentText}
                           onChange={(e) => setNoCommentText(e.target.value)}
-                          placeholder="Reason for voting No (helps AI Concierge)..."
+                          placeholder="Reason for voting No (required)..."
+                          required
                           className="bg-card border border-slate-light rounded-[6px] px-2.5 py-1.5 text-xs text-ink outline-none focus:border-route"
                         />
+                        {!noCommentText.trim() && (
+                          <span className="text-[10px] font-sans text-clay">
+                            Please enter a reason so AI Concierge can rethink a compromise.
+                          </span>
+                        )}
                         <div className="flex gap-2">
                           <button
                             type="button"
@@ -529,11 +642,16 @@ export const BranchViewScreen: React.FC = () => {
                           </button>
                           <button
                             type="button"
-                            disabled={votingPrpId === prop.prpId}
-                            onClick={() =>
-                              handleVote(prop.prpId, 'no', noCommentText.trim() || 'Prefers another option')
-                            }
-                            className="flex-1 py-1 text-[11px] font-mono font-bold bg-clay text-card rounded-[6px]"
+                            disabled={!noCommentText.trim() || votingPrpId === prop.prpId}
+                            onClick={() => {
+                              if (!noCommentText.trim()) return
+                              handleVote(prop.prpId, 'no', noCommentText.trim())
+                            }}
+                            className={`flex-1 py-1 text-[11px] font-mono font-bold rounded-[6px] ${
+                              !noCommentText.trim()
+                                ? 'bg-slate-light text-slate cursor-not-allowed'
+                                : 'bg-clay text-card'
+                            }`}
                           >
                             Submit No
                           </button>
@@ -544,12 +662,14 @@ export const BranchViewScreen: React.FC = () => {
                     <div className="flex gap-2">
                       <button
                         type="button"
-                        disabled={votingPrpId === prop.prpId}
+                        disabled={isFrozen || isConfirmed || votingPrpId === prop.prpId}
                         onClick={() => handleVote(prop.prpId, 'no')}
                         className={`flex-1 py-1.5 rounded-[8px] font-mono text-xs font-bold transition-all border flex items-center justify-center gap-1 ${
-                          myVote === 'no'
-                            ? 'bg-clay text-card border-clay shadow-xs'
-                            : 'bg-paper text-clay border-clay/30 hover:bg-clay/10'
+                          isFrozen || isConfirmed
+                            ? 'bg-paper text-slate border-slate-light opacity-50 cursor-not-allowed'
+                            : myVote === 'no'
+                              ? 'bg-clay text-card border-clay shadow-xs'
+                              : 'bg-paper text-clay border-clay/30 hover:bg-clay/10'
                         }`}
                       >
                         <XCircle className="w-3.5 h-3.5" />
@@ -557,12 +677,14 @@ export const BranchViewScreen: React.FC = () => {
                       </button>
                       <button
                         type="button"
-                        disabled={votingPrpId === prop.prpId}
+                        disabled={isFrozen || isConfirmed || votingPrpId === prop.prpId}
                         onClick={() => handleVote(prop.prpId, 'yes')}
                         className={`flex-1 py-1.5 rounded-[8px] font-mono text-xs font-bold transition-all border flex items-center justify-center gap-1 ${
-                          myVote === 'yes'
-                            ? 'bg-emerald-700 text-card border-emerald-700 shadow-xs'
-                            : 'bg-paper text-emerald-700 border-emerald-700/30 hover:bg-emerald-50'
+                          isFrozen || isConfirmed
+                            ? 'bg-paper text-slate border-slate-light opacity-50 cursor-not-allowed'
+                            : myVote === 'yes'
+                              ? 'bg-emerald-700 text-card border-emerald-700 shadow-xs'
+                              : 'bg-paper text-emerald-700 border-emerald-700/30 hover:bg-emerald-50'
                         }`}
                       >
                         <CheckCircle2 className="w-3.5 h-3.5" />
@@ -570,20 +692,40 @@ export const BranchViewScreen: React.FC = () => {
                       </button>
                     </div>
 
+                    {isFrozen && (
+                      <div className="text-center py-1.5 rounded-[8px] bg-rose-50 border border-rose-200 text-rose-700 font-mono text-[11px] font-semibold flex items-center justify-center gap-1">
+                        <Lock className="w-3.5 h-3.5" />
+                        Voting Frozen — 10:00 window ended
+                      </div>
+                    )}
+
                     {isConfirmed ? (
                       <div className="text-center py-1.5 rounded-[8px] bg-emerald-50 border border-emerald-200 text-emerald-800 font-mono text-[11px] font-bold flex items-center justify-center gap-1">
                         <Check className="w-3.5 h-3.5" />
                         Confirmed into Plan
                       </div>
-                    ) : (
+                    ) : hasObjection ? (
                       <button
                         type="button"
-                        disabled={lockingPrpId === prop.prpId}
-                        onClick={() => handleLockIn(prop.prpId)}
-                        className="w-full py-1.5 rounded-[8px] bg-paper border border-slate-light hover:border-route font-mono text-[11px] font-semibold text-ink transition-all"
+                        disabled={isReconciling}
+                        onClick={() => handleAskAiConcierge(prop.prpId)}
+                        className="w-full py-1.5 rounded-[8px] bg-route/10 border border-route/40 hover:bg-route/15 font-mono text-[11px] font-bold text-route transition-all flex items-center justify-center gap-1.5"
                       >
-                        {lockingPrpId === prop.prpId ? 'Confirming...' : 'Lock In This Option'}
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>{isReconciling ? 'Rethinking...' : 'Rethink with AI Concierge'}</span>
                       </button>
+                    ) : (
+                      prop.yesVotes > 0 &&
+                      !isFrozen && (
+                        <button
+                          type="button"
+                          disabled={lockingPrpId === prop.prpId}
+                          onClick={() => handleLockIn(prop.prpId)}
+                          className="w-full py-1.5 rounded-[8px] bg-paper border border-slate-light hover:border-route font-mono text-[11px] font-semibold text-ink transition-all"
+                        >
+                          {lockingPrpId === prop.prpId ? 'Confirming...' : 'Lock In This Option'}
+                        </button>
+                      )
                     )}
                   </div>
                 </div>
@@ -606,7 +748,7 @@ export const BranchViewScreen: React.FC = () => {
 
             <Button
               type="button"
-              onClick={handleAskAiConcierge}
+              onClick={() => handleAskAiConcierge()}
               disabled={isReconciling || !selectedSlot}
               className="text-xs py-1.5 px-3.5 flex items-center gap-1.5"
             >

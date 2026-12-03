@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react'
+import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react'
 import { useParams } from 'react-router-dom'
 import { PageWrapper } from '../components/layout/PageWrapper'
 import { Button } from '../components/ui/Button'
@@ -7,7 +7,7 @@ import { Modal } from '../components/ui/Modal'
 import { FaceRegistration } from '../components/face/FaceRegistration'
 import { useTripContext } from '../context/TripContext'
 import { useAuthContext } from '../context/AuthContext'
-import { getMemoriesBoards, getFaceStatus, uploadTripPhoto } from '../lib/api'
+import { getMemoriesBoards, getFaceStatus, uploadTripPhoto, getTrip } from '../lib/api'
 
 export interface MemoryPhotoItem {
   id: string
@@ -25,7 +25,7 @@ export interface MemoryPhotoItem {
 
 export const MemoriesScreen: React.FC = () => {
   const { trpId = 'trp_goa_2026' } = useParams()
-  const { addToast } = useTripContext()
+  const { trip, setTrip, addToast } = useTripContext()
   const { user, getToken } = useAuthContext()
   const fileInputRef = useRef<HTMLInputElement>(null)
 
@@ -87,9 +87,8 @@ export const MemoriesScreen: React.FC = () => {
   const [newFolderName, setNewFolderName] = useState('')
   const [isFaceRegistered, setIsFaceRegistered] = useState(false)
   const [isGeneratingStory, setIsGeneratingStory] = useState(false)
-  const [tripStory, setTripStory] = useState(
-    'The trip kicked off with lazy mornings at Artjuna, sipping fresh coffee under the banyan trees. As the days blurred into sun-drenched afternoons on Candolim, the evenings were marked by long, reflective sunset walks along the shoreline capturing the vibrant hues of the Arabian Sea.'
-  )
+  const [isStoryModalOpen, setIsStoryModalOpen] = useState(false)
+  const [generatedStory, setGeneratedStory] = useState('')
 
   // Persistent Photos State
   const [photos, setPhotos] = useState<MemoryPhotoItem[]>(() => {
@@ -144,7 +143,14 @@ export const MemoriesScreen: React.FC = () => {
     }
     checkStatus()
     fetchMemories()
-  }, [trpId, user?.id, fetchMemories, getToken])
+    if (trpId && (!trip || trip.trpId !== trpId)) {
+      getTrip(trpId, getToken)
+        .then((tripData) => {
+          if (tripData) setTrip(tripData)
+        })
+        .catch(() => {})
+    }
+  }, [trpId, user?.id, fetchMemories, getToken, trip, setTrip])
 
   // Save folders & photos to localStorage whenever they change
   React.useEffect(() => {
@@ -246,15 +252,81 @@ export const MemoriesScreen: React.FC = () => {
     fileInputRef.current?.click()
   }
 
+  const highlights = useMemo(() => {
+    const dayCounts: Record<string, number> = {}
+    const folderCounts: Record<string, number> = {}
+    photos.forEach((p) => {
+      const d = p.day || 'Day 1'
+      dayCounts[d] = (dayCounts[d] || 0) + 1
+      if (p.folder && p.folder !== 'All') {
+        folderCounts[p.folder] = (folderCounts[p.folder] || 0) + 1
+      }
+    })
+
+    const topDayEntry = Object.entries(dayCounts).sort((a, b) => b[1] - a[1])[0]
+    const topDay = topDayEntry ? topDayEntry[0] : 'Day 1'
+    const topDayCount = topDayEntry ? topDayEntry[1] : 0
+
+    const nonAllFolders = folders.filter((f) => f !== 'All')
+    const topFolderEntry = Object.entries(folderCounts).sort((a, b) => b[1] - a[1])[0]
+    const topFolder = topFolderEntry ? topFolderEntry[0] : (nonAllFolders[0] || 'All')
+    const topFolderCount = topFolderEntry ? topFolderEntry[1] : 0
+
+    const effectiveUid = user?.id || 'usr_panchami'
+    const taggedCount = photos.filter(
+      (p) => p.taggedUsers && p.taggedUsers.some((u) => u.usrId === effectiveUid)
+    ).length
+
+    return { topDay, topDayCount, topFolder, topFolderCount, taggedCount }
+  }, [photos, folders, user?.id])
+
+  const buildRealTripStory = () => {
+    const title = trip?.title || 'Our Trip'
+    const items = (trip?.itinerary?.items || trip?.items || []) as Array<{
+      title?: string
+      dayIndex?: number
+    }>
+    const activityNames = items
+      .slice(0, 4)
+      .map((it) => it.title)
+      .filter(Boolean) as string[]
+    const activitySummary =
+      activityNames.length > 0
+        ? `Key stops included ${activityNames.join(', ')}.`
+        : 'Every stop brought the group closer together.'
+
+    const dateSpan =
+      trip?.startDate && trip?.endDate ? ` (${trip.startDate} to ${trip.endDate})` : ''
+    const memberCount = trip?.members?.length || trip?.partySize || 0
+    const groupText = memberCount > 0 ? `with all ${memberCount} travelers ` : ''
+    const folderList = folders.filter((f) => f !== 'All').slice(0, 3)
+    const albumText =
+      folderList.length > 0 ? ` organized across ${folderList.join(', ')}` : ''
+
+    return (
+      `${title}${dateSpan} came alive ${groupText}across ${photos.length} captured memory photo(s)${albumText}. ` +
+      `${activitySummary} ${highlights.topDay} stood out as the most photographed day (${highlights.topDayCount} photo(s)), ` +
+      `while "${highlights.topFolder}" led the albums.`
+    )
+  }
+
   const handleGenerateStory = () => {
     setIsGeneratingStory(true)
     setTimeout(() => {
-      setTripStory(
-        'From thrilling Dudhsagar jungle jeep treks to peaceful sunset dinners at Anjuna Beach, the crew explored Old Goa’s heritage forts and relished coastal seafood feasts together.'
-      )
+      setGeneratedStory(buildRealTripStory())
       setIsGeneratingStory(false)
-      addToast('New narrative trip story generated with AI!', 'success')
-    }, 1200)
+      setIsStoryModalOpen(true)
+      addToast('Trip story generated from your itinerary & memories!', 'success')
+    }, 500)
+  }
+
+  const handleCopyStory = async () => {
+    try {
+      await navigator.clipboard.writeText(generatedStory)
+      addToast('Trip story copied to clipboard!', 'success')
+    } catch {
+      addToast('Could not copy automatically — select the text to copy.', 'info')
+    }
   }
 
   const filteredPhotos = photos.filter((p) => {
@@ -269,7 +341,7 @@ export const MemoriesScreen: React.FC = () => {
   })
 
   return (
-    <PageWrapper trpId={trpId} tripTitle="Goa Getaway">
+    <PageWrapper trpId={trpId} tripTitle={trip?.title}>
       {/* Hidden File Input for uploading local gallery photos */}
       <input
         type="file"
@@ -280,59 +352,108 @@ export const MemoriesScreen: React.FC = () => {
         className="hidden"
       />
 
-      <div className="flex flex-col gap-8 max-w-5xl mx-auto">
-        {/* 1. TOP SECTION: Memory Highlights & Featured Narrative (PDF Page 16 Design) */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-          {/* Left Highlights Panel */}
-          <div className="bg-card border border-slate-light rounded-[12px] p-5 shadow-xs flex flex-col justify-between gap-4">
-            <div>
+      <div className="flex flex-col gap-6 max-w-5xl mx-auto">
+        {/* 1. TOP SECTION: Memory Highlights & Interactive Quick Filters */}
+        <div className="bg-card border border-slate-light rounded-[12px] p-5 sm:p-6 shadow-xs flex flex-col gap-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-3">
               <h3 className="font-serif font-bold text-lg text-ink flex items-center gap-2">
                 <span>✨ Memory Highlights</span>
               </h3>
-
-              <div className="flex flex-col gap-2 font-sans text-xs text-slate mt-3">
-                <div className="flex items-center gap-2">
-                  <span>📍</span>
-                  <span>Beach Day - Most photographed</span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <span>🍽️</span>
-                  <span>Food Memories - Beach shack dinner</span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <span>👥</span>
-                  <span>Group Moments - {photos.length} photos</span>
-                </div>
-              </div>
+              <span className="font-mono text-xs text-slate bg-paper border border-slate-light px-3 py-1 rounded-full">
+                {photos.length} Photos • {Math.max(0, folders.length - 1)} Folders
+              </span>
             </div>
 
             <Button
               variant="secondary"
               onClick={handleGenerateStory}
               disabled={isGeneratingStory}
-              className="w-full py-2 text-xs"
+              className="text-xs px-3.5 py-1.5 min-h-[36px]"
             >
               {isGeneratingStory ? 'Generating...' : 'Generate Trip Story ✨'}
             </Button>
           </div>
 
-          {/* Right Narrative Story Panel */}
-          <div className="md:col-span-2 bg-paper border border-slate-light rounded-[12px] p-6 shadow-xs flex flex-col justify-between gap-4">
-            <div>
-              <span className="font-mono text-[10px] text-slate uppercase font-bold tracking-wider">
-                FEATURED NARRATIVE
-              </span>
-              <h2 className="font-serif text-2xl font-bold text-ink mt-1">
-                Your Goa Story
-              </h2>
-              <p className="font-sans text-xs sm:text-sm text-slate leading-relaxed mt-2">
-                {tripStory}
-              </p>
-            </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <button
+              type="button"
+              onClick={() => {
+                const next = selectedDay === highlights.topDay ? 'All' : highlights.topDay
+                setActiveTab('all')
+                setSelectedFolder('All')
+                setSelectedDay(next)
+              }}
+              className={`text-left border rounded-[10px] px-4 py-3 flex items-center justify-between gap-2 font-sans text-xs transition-all ${
+                selectedDay === highlights.topDay && activeTab === 'all'
+                  ? 'bg-route/10 border-route text-ink ring-1 ring-route/40'
+                  : 'bg-paper border-slate-light text-slate hover:border-route'
+              }`}
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="text-sm shrink-0">📍</span>
+                <div className="min-w-0">
+                  <span className="font-semibold text-ink block truncate">
+                    Most Photographed: {highlights.topDay}
+                  </span>
+                  <span>{highlights.topDayCount} photo(s) • Click to filter</span>
+                </div>
+              </div>
+            </button>
 
-            <a href="#full-story" className="font-mono text-xs font-bold text-route hover:underline">
-              View Full Story &rarr;
-            </a>
+            <button
+              type="button"
+              onClick={() => {
+                const next = selectedFolder === highlights.topFolder ? 'All' : highlights.topFolder
+                setActiveTab('all')
+                setSelectedDay('All')
+                setSelectedFolder(next)
+              }}
+              className={`text-left border rounded-[10px] px-4 py-3 flex items-center justify-between gap-2 font-sans text-xs transition-all ${
+                selectedFolder === highlights.topFolder && highlights.topFolder !== 'All' && activeTab === 'all'
+                  ? 'bg-route/10 border-route text-ink ring-1 ring-route/40'
+                  : 'bg-paper border-slate-light text-slate hover:border-route'
+              }`}
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="text-sm shrink-0">📁</span>
+                <div className="min-w-0">
+                  <span className="font-semibold text-ink block truncate">
+                    Top Album: {highlights.topFolder}
+                  </span>
+                  <span>{highlights.topFolderCount} photo(s) • Click to open</span>
+                </div>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                const nextTab = activeTab === 'my' ? 'all' : 'my'
+                setSelectedDay('All')
+                setSelectedFolder('All')
+                setActiveTab(nextTab)
+              }}
+              className={`text-left border rounded-[10px] px-4 py-3 flex items-center justify-between gap-2 font-sans text-xs transition-all ${
+                activeTab === 'my'
+                  ? 'bg-route/10 border-route text-ink ring-1 ring-route/40'
+                  : 'bg-paper border-slate-light text-slate hover:border-route'
+              }`}
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="text-sm shrink-0">👥</span>
+                <div className="min-w-0">
+                  <span className="font-semibold text-ink block truncate">
+                    Face-Matched & Group
+                  </span>
+                  <span>
+                    {highlights.taggedCount > 0
+                      ? `${highlights.taggedCount} matched`
+                      : `${photos.length} group photos`} • View My Photos
+                  </span>
+                </div>
+              </div>
+            </button>
           </div>
         </div>
 
@@ -556,6 +677,47 @@ export const MemoriesScreen: React.FC = () => {
                 </Button>
               </div>
             </form>
+          </Modal>
+        )}
+
+        {/* Modal: Generated Trip Story */}
+        {isStoryModalOpen && (
+          <Modal
+            isOpen={isStoryModalOpen}
+            onClose={() => setIsStoryModalOpen(false)}
+            title={`${trip?.title || 'Trip'} — AI Trip Story`}
+          >
+            <div className="flex flex-col gap-4">
+              <p className="font-sans text-sm text-ink leading-relaxed bg-paper border border-slate-light rounded-[10px] p-4">
+                {generatedStory}
+              </p>
+              <div className="flex flex-wrap gap-2 justify-end">
+                <Button
+                  type="button"
+                  variant="secondary"
+                  onClick={handleGenerateStory}
+                  disabled={isGeneratingStory}
+                  className="text-xs"
+                >
+                  Regenerate
+                </Button>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  onClick={handleCopyStory}
+                  className="text-xs"
+                >
+                  Copy Story
+                </Button>
+                <Button
+                  type="button"
+                  onClick={() => setIsStoryModalOpen(false)}
+                  className="text-xs"
+                >
+                  Done
+                </Button>
+              </div>
+            </div>
           </Modal>
         )}
       </div>

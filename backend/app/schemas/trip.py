@@ -69,13 +69,20 @@ class JoinByCodeInput(BaseModel):
     code: str
     message: Optional[str] = None
 
+class ChatAttachmentInput(BaseModel):
+    fileName: str
+    fileUrl: str
+    mimeType: Optional[str] = None
+    fileSize: Optional[int] = None
+
 class ChatMessageInput(BaseModel):
-    content: str
+    content: str = ""
     isProposal: bool = False
     proposalRefId: Optional[str] = None
     replyToMessageId: Optional[str] = None
     replyToSender: Optional[str] = None
     replyToContent: Optional[str] = None
+    attachment: Optional[ChatAttachmentInput] = None
 
 class PhotoCreateInput(BaseModel):
     photoUrl: str
