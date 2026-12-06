@@ -1,5 +1,6 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
+import logging
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from ..database import get_db
@@ -12,6 +13,9 @@ from ..schemas.trip import (
 )
 from ..services.clerk_auth import get_current_user
 from ..utils import generate_id, parse_time, money, generate_invite_code
+from ..websocket_manager import ws_manager
+
+logger = logging.getLogger("wandermatch.trips")
 
 router = APIRouter(route_class=RFC7807ValidationRoute)
 
@@ -965,10 +969,8 @@ async def get_trip_chat_messages(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """Retrieve chat history for a trip."""
-    trip = db.query(Trip).filter(Trip.trip_id == trip_id).first()
-    if not trip:
-        raise HTTPException(status_code=404, detail="Trip not found")
+    """Retrieve chat history for an authorized trip member."""
+    verify_trip_member(db, trip_id, current_user.user_id)
 
     messages = db.query(TripChatMessage).filter(
         TripChatMessage.trip_id == trip_id
@@ -977,6 +979,11 @@ async def get_trip_chat_messages(
     result = []
     for msg in messages:
         sender = db.query(User).filter(User.user_id == msg.user_id).first()
+        created_at_val = (
+            msg.created_at.isoformat()
+            if isinstance(msg.created_at, datetime)
+            else str(msg.created_at)
+        )
         result.append({
             "messageId": msg.message_id,
             "tripId": msg.trip_id,
@@ -984,9 +991,9 @@ async def get_trip_chat_messages(
             "senderName": sender.display_name if sender else "Member",
             "avatarUrl": sender.avatar_url if sender else None,
             "content": msg.content,
-            "isProposal": msg.is_proposal or False,
+            "isProposal": bool(msg.is_proposal),
             "proposalRefId": msg.proposal_ref_id,
-            "createdAt": str(msg.created_at)
+            "createdAt": created_at_val,
         })
     return result
 
@@ -997,34 +1004,65 @@ async def post_trip_chat_message(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """Send a chat message to a trip."""
-    trip = db.query(Trip).filter(Trip.trip_id == trip_id).first()
-    if not trip:
-        raise HTTPException(status_code=404, detail="Trip not found")
+    """Send a chat message to a trip as the authenticated member and broadcast post-commit."""
+    verify_trip_member(db, trip_id, current_user.user_id)
 
+    now_utc = datetime.now(timezone.utc)
     msg_id = generate_id("msg_")
     msg = TripChatMessage(
         message_id=msg_id,
         trip_id=trip_id,
         user_id=current_user.user_id,
-        content=body.content.strip(),
+        content=body.content,
         is_proposal=body.isProposal,
         proposal_ref_id=body.proposalRefId,
+        created_at=now_utc,
     )
     db.add(msg)
     db.commit()
 
-    return {
+    created_at_iso = (
+        msg.created_at.isoformat()
+        if isinstance(msg.created_at, datetime)
+        else now_utc.isoformat()
+    )
+    sender_name = getattr(current_user, "display_name", None) or "Member"
+    avatar_url = getattr(current_user, "avatar_url", None)
+
+    response_payload = {
         "messageId": msg_id,
         "tripId": trip_id,
         "userId": current_user.user_id,
-        "senderName": current_user.display_name,
-        "avatarUrl": current_user.avatar_url,
+        "senderName": sender_name,
+        "avatarUrl": avatar_url,
         "content": msg.content,
-        "isProposal": msg.is_proposal,
+        "isProposal": bool(msg.is_proposal),
         "proposalRefId": msg.proposal_ref_id,
-        "createdAt": str(msg.created_at)
+        "createdAt": created_at_iso,
     }
+
+    try:
+        await ws_manager.broadcast_event(
+            trip_id,
+            "newChatMessage",
+            {
+                **response_payload,
+                "msgId": msg_id,
+                "usrId": current_user.user_id,
+                "displayName": sender_name,
+                "text": msg.content,
+                "sentAt": created_at_iso,
+            },
+        )
+    except Exception as exc:
+        logger.warning(
+            "Failed to broadcast newChatMessage for trip '%s' message '%s': %s",
+            trip_id,
+            msg_id,
+            type(exc).__name__,
+        )
+
+    return response_payload
 
 # ==================================================
 # TRIP PHOTOS ENDPOINTS

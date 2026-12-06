@@ -93,10 +93,26 @@ class JoinByCodeInput(CamelModel):
     message: Optional[str] = None
 
 
+MAX_CHAT_CONTENT_LENGTH = 2000
+
+
 class ChatMessageInput(CamelModel):
     content: str
     isProposal: bool = False
     proposalRefId: Optional[str] = None
+
+    @field_validator("content")
+    @classmethod
+    def validate_content(cls, v: str) -> str:
+        """Enforce non-empty trimmed chat content within maximum length bounds."""
+        trimmed = v.strip()
+        if not trimmed:
+            raise ValueError("VAL_EMPTY_CHAT_MESSAGE: Chat message content cannot be empty.")
+        if len(trimmed) > MAX_CHAT_CONTENT_LENGTH:
+            raise ValueError(
+                f"VAL_CHAT_MESSAGE_TOO_LONG: Chat message exceeds maximum length of {MAX_CHAT_CONTENT_LENGTH} characters."
+            )
+        return trimmed
 
 
 class PhotoCreateInput(CamelModel):

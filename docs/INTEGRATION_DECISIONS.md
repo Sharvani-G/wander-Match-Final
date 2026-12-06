@@ -322,3 +322,17 @@
   2. In `backend/app/routers/photos.py`, set `DEFAULT_MAX_IMAGE_PIXELS = 25_000_000` (`MAX_IMAGE_PIXELS` env), promoted `Image.DecompressionBombWarning` to error inside `_verify_decoded_image`, and caught `DecompressionBombError`/`DecompressionBombWarning` with immediate `_safe_cleanup_file` and RFC 7807 `400` (`ERR_IMAGE_DECOMPRESSION_BOMB`).
   3. In `FaceRecognitionAdapter.match_photo`, passed an open file handle (`with open(file_path, "rb")`) directly to `httpx` (`FileField.CHUNK_SIZE = 65536`) for bounded 64 KB chunked multipart transfer with guaranteed file-handle closure.
 - **Panchami-Owned Files Affected:** `ai/DeepFace/backend/services/face/matching.py`, `backend/app/routers/photos.py`, `backend/app/adapters/face_recognition_adapter.py`, `backend/tests/test_phase4_photos_deepface.py`.
+
+---
+
+## 15. Phase 5 Integration Decision Register
+
+### `IDR-019` — Trip Chat Hardening, Validation & Post-Commit `newChatMessage` Broadcast (`trips.py`)
+- **Date:** 2026-12-07
+- **Status:** Implemented (Phase 5A.1)
+- **Problem & Evidence:** `GET /api/trips/{trip_id}/chat` and `POST /api/trips/{trip_id}/chat` in `backend/app/routers/trips.py` previously queried `Trip` without `verify_trip_member`, accepted blank/unbounded chat messages, and did not broadcast `newChatMessage` over WebSocket. Additionally, `origin/niki-ui` sends optional `replyTo*` / `attachment` metadata, whereas `TripChatMessage` (`backend/app/models/additive.py`) has no attachment or reply-to columns.
+- **Chosen Approach:**
+  1. Enforced `verify_trip_member(db, trip_id, current_user.user_id)` (`ACTIVE_MEMBER_STATUSES` / owner) on both `GET` and `POST /api/trips/{trip_id}/chat` and derived `user_id` exclusively from `current_user.user_id`.
+  2. Added `ChatMessageInput.validate_content` (`backend/app/schemas/trip.py`) trimming whitespace, rejecting empty messages, and enforcing `MAX_CHAT_CONTENT_LENGTH = 2000` (`422` RFC 7807). Unsupported frontend fields (`attachment`, `replyToMessageId`, `replyToSender`, `replyToContent`) are ignored without inventing DB persistence.
+  3. Broadcast `newChatMessage` via `ws_manager.broadcast_event` strictly after `db.commit()`, including both `PANCHAMI.md` (`messageId`, `tripId`, `userId`, `senderName`, `content`, `createdAt`) and `INTEGRATION_CONTRACT.md`/`niki-ui` (`msgId`, `usrId`, `displayName`, `text`, `sentAt`) fields. Post-commit WebSocket delivery failures are logged and do not roll back or fail the persisted HTTP response.
+- **Panchami-Owned Files Affected:** `backend/app/schemas/trip.py`, `backend/app/routers/trips.py`, `backend/tests/test_phase5a1_chat.py`.
