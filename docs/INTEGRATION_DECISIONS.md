@@ -358,3 +358,15 @@
   2. Implemented `POST /api/branches/{brc_id}/confirm` directly against `Branch`, `BranchMember`, and `SlotConsensus` using `with_for_update()` row locks, idempotent member confirmation, branch finalization (`FINALIZED`) when all branch members confirm, and slot confirmation (`CONFIRMED`) when all top-level (`parent_branch_id IS NULL`) branches finalize, broadcasting `branchConfirmed` and `slotStatusChanged` strictly post-commit. (Note: SQLite unit tests do not enforce `FOR UPDATE` row locks; PostgreSQL enforces them at runtime.)
   3. Implemented `POST /api/branches/{brc_id}/modify` (`BranchModifyRequest` rejecting blank/oversized comments), recording an explicit `RevisionHistory` entry (`snapshot_type="BRANCH_MODIFICATION_NOTE"`) for non-finalized branches without inventing `Branch` columns or AI sub-group regeneration.
 - **Panchami-Owned Files Affected:** `backend/app/schemas/proposal.py`, `backend/app/routers/consensus.py`, `backend/tests/test_phase5b_branches.py`.
+
+---
+
+### `IDR-022` — Solo Group & Tour Guide Matching Hardening (`matching.py`, `ai/matching/`)
+- **Date:** 2026-12-07
+- **Status:** Adopted
+- **Problem & Evidence:** `origin/sharvani-backend` does not define `matching_service.py`; solo group and guide matching live in Panchami-owned `backend/app/routers/matching.py` and `backend/app/ai/matching/`. Previously, `match_groups` excluded `"pending"`/`"rejected"` `TripMember` rows, aggregated inactive members' preferences, and lacked deterministic tie-breaking, while `match_guides` silently fell back to `db.query(City).first()` and `db.query(TourGuide).limit(10).all()` when a city or active city guides were absent and accepted negative `maxBudget` values.
+- **Chosen Approach:**
+  1. Hardened `POST /api/solo-matching/groups` to exclude only `Trip.owner_user_id == current_user.user_id` and `TripMember.status.in_(ACTIVE_MEMBER_STATUSES)`, aggregate preferences and distinct `memberCount` exclusively from active members (`ACTIVE_MEMBER_STATUSES`), and sort deterministically by `(-compatibilityScore, startDate, trpId)` with `0..100` clamped deterministic scores.
+  2. Hardened `POST /api/solo-matching/guides` (`GuideMatchInput`) to reject blank `city` and negative/non-finite `maxBudget` via RFC 7807 `422`, treat `maxBudget=None` as unbounded and `maxBudget="0.00"` as `day_rate <= 0.00` for `withinBudget` scoring, remove all wrong-city and inactive-guide fallbacks (returning `[]` cleanly), format `dayRate`/`halfDayRate` to 2-decimal strings, and sort deterministically by `(-compatibilityScore, gidId)`.
+  3. Preserved deterministic rule-based scoring without LLM calls; if Sharvani adds `matching_service.py` in final integration, `matching.py` can delegate directly while keeping these contract invariants.
+- **Panchami-Owned Files Affected:** `backend/app/schemas/matching.py`, `backend/app/ai/matching/group_compatibility_scorer.py`, `backend/app/ai/matching/guide_compatibility_scorer.py`, `backend/app/routers/matching.py`, `backend/tests/test_phase5c_matching.py`.

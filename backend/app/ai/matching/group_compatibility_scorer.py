@@ -29,29 +29,33 @@ def compute_group_compatibility(
     # Interest overlap (Jaccard-style, max 40 points)
     user_set = set(user_interests)
     trip_set = set(trip_member_interests)
-    shared_interests = list(user_set & trip_set)
+    shared_interests = sorted(user_set & trip_set)
     union = user_set | trip_set
     interest_points = int((len(shared_interests) / len(union)) * 40) if union else 0
     
     # Language overlap (max 30 points)
     user_lang_set = set(user_languages)
     trip_lang_set = set(trip_member_languages)
-    shared_languages = list(user_lang_set & trip_lang_set)
+    shared_languages = sorted(user_lang_set & trip_lang_set)
     language_points = int((len(shared_languages) / len(user_lang_set)) * 30) if user_lang_set else 0
     
     # Date overlap (max 20 points)
-    today = date.today()
-    overlap_start = max(today, trip_start)
-    overlap_end = trip_end
-    overlap_days = max(0, (overlap_end - overlap_start).days)
-    trip_duration = max(1, (trip_end - trip_start).days)
-    date_points = min(20, int((overlap_days / trip_duration) * 20))
+    if trip_start and trip_end:
+        today = date.today()
+        overlap_start = max(today, trip_start)
+        overlap_end = trip_end
+        overlap_days = max(0, (overlap_end - overlap_start).days)
+        trip_duration = max(1, (trip_end - trip_start).days)
+        date_points = min(20, int((overlap_days / trip_duration) * 20))
+    else:
+        overlap_days = 0
+        date_points = 0
     
     # Age group match (10 points)
     age_group_match = user_age_group in trip_member_age_groups if trip_member_age_groups else True
     age_group_points = 10 if age_group_match else 0
     
-    total_score = min(100, interest_points + language_points + date_points + age_group_points)
+    total_score = max(0, min(100, interest_points + language_points + date_points + age_group_points))
     
     return {
         "score": total_score,
