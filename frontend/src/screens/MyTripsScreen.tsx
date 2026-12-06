@@ -5,16 +5,16 @@ import { Button } from '../components/ui/Button'
 import { Input } from '../components/ui/Input'
 import { Modal } from '../components/ui/Modal'
 import { EmptyState } from '../components/ui/EmptyState'
-import { getTrips, joinByCode } from '../lib/api'
+import { getTrips, joinByCode, exitTrip, deleteTrip } from '../lib/api'
 import { useAuthContext } from '../context/AuthContext'
 import { useTripContext } from '../context/TripContext'
 import type { Trip } from '../types/trip'
-import { Copy, Plus, Compass, KeyRound, Check } from 'lucide-react'
+import { Copy, Plus, Compass, KeyRound, Check, LogOut, Trash2 } from 'lucide-react'
 
 export const MyTripsScreen: React.FC = () => {
   const navigate = useNavigate()
-  const { getToken } = useAuthContext()
-  const { addToast } = useTripContext()
+  const { currentUser, getToken } = useAuthContext()
+  const { trip: activeTrip, setTrip, addToast } = useTripContext()
 
   const [trips, setTrips] = useState<Trip[]>([])
   const [isLoading, setIsLoading] = useState(true)
@@ -24,6 +24,13 @@ export const MyTripsScreen: React.FC = () => {
   const [joinCode, setJoinCode] = useState('')
   const [isSubmittingJoin, setIsSubmittingJoin] = useState(false)
   const [copiedId, setCopiedId] = useState<string | null>(null)
+
+  // Exit / Delete Confirmation Modal State
+  const [tripActionTarget, setTripActionTarget] = useState<{
+    trip: Trip
+    action: 'exit' | 'delete'
+  } | null>(null)
+  const [isSubmittingAction, setIsSubmittingAction] = useState(false)
 
   const fetchUserTrips = () => {
     setIsLoading(true)
@@ -79,6 +86,45 @@ export const MyTripsScreen: React.FC = () => {
       addToast(err.message || 'Invalid or expired join code', 'error')
     } finally {
       setIsSubmittingJoin(false)
+    }
+  }
+
+  const openTripAction = (
+    e: React.MouseEvent,
+    targetTrip: Trip,
+    action: 'exit' | 'delete'
+  ) => {
+    e.preventDefault()
+    e.stopPropagation()
+    setTripActionTarget({ trip: targetTrip, action })
+  }
+
+  const handleConfirmTripAction = async () => {
+    if (!tripActionTarget) return
+    const { trip: targetTrip, action } = tripActionTarget
+    setIsSubmittingAction(true)
+    try {
+      if (action === 'delete') {
+        await deleteTrip(targetTrip.trpId, getToken)
+        addToast(`Deleted trip "${targetTrip.title}".`, 'success')
+      } else {
+        const res = await exitTrip(targetTrip.trpId, getToken)
+        addToast(
+          res.deletedTrip
+            ? `Exited and deleted "${targetTrip.title}" (no members remaining).`
+            : `Exited trip "${targetTrip.title}".`,
+          'info'
+        )
+      }
+      setTrips((prev) => prev.filter((t) => t.trpId !== targetTrip.trpId))
+      if (activeTrip?.trpId === targetTrip.trpId) {
+        setTrip(null)
+      }
+      setTripActionTarget(null)
+    } catch (err: any) {
+      addToast(err?.message || `Failed to ${action} trip`, 'conflict')
+    } finally {
+      setIsSubmittingAction(false)
     }
   }
 
@@ -199,12 +245,41 @@ export const MyTripsScreen: React.FC = () => {
                           PS
                         </div>
                       </div>
-                      <span className="font-mono text-[11px] text-slate">{trip.partySize || 4} members</span>
+                      <span className="font-mono text-[11px] text-slate">
+                        {trip.memberCount ?? trip.partySize ?? 1} members
+                      </span>
                     </div>
 
-                    <span className="text-route font-bold group-hover:translate-x-0.5 transition-transform">
-                      {trip.status === 'Draft' || trip.status === 'draft' ? 'Edit Draft \u2192' : 'Workspace \u2192'}
-                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={(e) => openTripAction(e, trip, 'exit')}
+                        title="Exit trip"
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-light bg-paper hover:border-amber-400 hover:text-amber-800 text-slate font-mono text-[10px] font-semibold transition-colors"
+                      >
+                        <LogOut className="w-3 h-3" />
+                        <span>Exit</span>
+                      </button>
+
+                      {Boolean(
+                        currentUser?.usrId &&
+                          (trip.ownerId === currentUser.usrId || trip.ownerUserId === currentUser.usrId)
+                      ) && (
+                        <button
+                          type="button"
+                          onClick={(e) => openTripAction(e, trip, 'delete')}
+                          title="Delete trip permanently"
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-mono text-[10px] font-semibold transition-colors"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>Delete</span>
+                        </button>
+                      )}
+
+                      <span className="text-route font-bold group-hover:translate-x-0.5 transition-transform ml-1">
+                        {trip.status === 'Draft' || trip.status === 'draft' ? 'Edit \u2192' : 'Open \u2192'}
+                      </span>
+                    </div>
                   </div>
                 </div>
               </Link>
@@ -248,6 +323,55 @@ export const MyTripsScreen: React.FC = () => {
             </div>
           </form>
         </Modal>
+
+        {/* EXIT / DELETE TRIP CONFIRMATION MODAL */}
+        {tripActionTarget && (
+          <Modal
+            isOpen={Boolean(tripActionTarget)}
+            onClose={() => !isSubmittingAction && setTripActionTarget(null)}
+            title={
+              tripActionTarget.action === 'delete'
+                ? `Delete "${tripActionTarget.trip.title}"?`
+                : `Exit "${tripActionTarget.trip.title}"?`
+            }
+          >
+            <div className="flex flex-col gap-4">
+              <p className="font-sans text-xs text-slate leading-relaxed">
+                {tripActionTarget.action === 'delete'
+                  ? 'This will permanently delete the trip, itinerary, proposals, votes, chat messages, and photos for all members. This action cannot be undone.'
+                  : 'You will leave this trip and remove it from your dashboard. If you are the owner and other members remain, ownership will transfer automatically.'}
+              </p>
+
+              <div className="flex items-center justify-end gap-3 pt-1">
+                <Button
+                  type="button"
+                  variant="secondary"
+                  disabled={isSubmittingAction}
+                  onClick={() => setTripActionTarget(null)}
+                  className="py-2 text-xs"
+                >
+                  Cancel
+                </Button>
+                <button
+                  type="button"
+                  disabled={isSubmittingAction}
+                  onClick={handleConfirmTripAction}
+                  className={`px-4 py-2 rounded-[8px] font-mono text-xs font-bold transition-colors ${
+                    tripActionTarget.action === 'delete'
+                      ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                      : 'bg-clay hover:opacity-90 text-card'
+                  } disabled:opacity-50`}
+                >
+                  {isSubmittingAction
+                    ? 'Processing...'
+                    : tripActionTarget.action === 'delete'
+                      ? 'Delete Trip'
+                      : 'Exit Trip'}
+                </button>
+              </div>
+            </div>
+          </Modal>
+        )}
       </div>
     </PageWrapper>
   )

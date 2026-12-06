@@ -572,3 +572,23 @@ export async function updateTrip(
     body: JSON.stringify(updates),
   }, getToken)
 }
+
+// POST exit trip (leaves membership; transfers ownership or deletes if sole member)
+export async function exitTrip(
+  trpId: string,
+  getToken?: () => Promise<string | null>
+): Promise<{ status: string; tripId: string; deletedTrip?: boolean }> {
+  return apiFetch(`/api/trips/${trpId}/exit`, {
+    method: 'POST',
+  }, getToken)
+}
+
+// DELETE trip permanently (owner only)
+export async function deleteTrip(
+  trpId: string,
+  getToken?: () => Promise<string | null>
+): Promise<{ status: string; tripId: string }> {
+  return apiFetch(`/api/trips/${trpId}`, {
+    method: 'DELETE',
+  }, getToken)
+}

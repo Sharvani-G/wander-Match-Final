@@ -3,9 +3,14 @@ import re
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 from ..database import get_db
-from ..models import User, Trip, TripMember, Itinerary, ItineraryItem, SlotConsensus, RevisionHistory, JoinRequest, TripInviteCode, TripChatMessage, ChatMessageReply, ChatMessageAttachment, Photo, City
+from ..models import (
+    User, Trip, TripMember, Itinerary, ItineraryItem, SlotConsensus, RevisionHistory,
+    JoinRequest, TripInviteCode, TripChatMessage, ChatMessageReply, ChatMessageAttachment,
+    Photo, PhotoPerson, Proposal, Vote, Branch, BranchMember, City
+)
 from ..schemas.trip import (
     CreateTripPhase1Input, AddItineraryItemsInput, TripUpdateInput, TripResponse,
     JoinRequestInput, JoinRequestResponse, JoinByCodeInput, ChatMessageInput, PhotoCreateInput
@@ -956,46 +961,65 @@ async def join_trip_by_code(
     db: Session = Depends(get_db)
 ):
     """
-    Validates join code, checks member state & trip status, and applies Mode A or Mode NA rules:
+    Validates either a short TripInviteCode OR a direct Trip ID (Team Access Code, e.g. trp_...),
+    checks member state & trip status, and applies Mode A or Mode NA rules:
     - Mode NA: Auto-approves & adds to trip_members immediately
     - Mode A: Submits join_requests with status='pending'
     """
-    clean_code = body.code.strip().upper()
-    
-    # Find matching active invite code
+    raw_code = (body.code or "").strip()
+    if not raw_code:
+        raise HTTPException(status_code=400, detail="Trip join code is required")
+
+    clean_upper = raw_code.upper()
+    clean_lower = raw_code.lower()
+
+    # 1. Try matching an active short invite code first
     invite = db.query(TripInviteCode).filter(
-        TripInviteCode.code == clean_code,
+        TripInviteCode.code == clean_upper,
         TripInviteCode.revoked_at.is_(None)
     ).order_by(TripInviteCode.created_at.desc()).first()
-    
-    if not invite:
-        raise HTTPException(status_code=404, detail="Invalid or expired trip join code")
-    
-    if invite.expires_at and invite.expires_at < datetime.utcnow():
-        raise HTTPException(status_code=400, detail="This join code has expired")
-    
-    trip_id = invite.trip_id
-    trip = db.query(Trip).filter(Trip.trip_id == trip_id).first()
+
+    trip = None
+    if invite:
+        if invite.expires_at and invite.expires_at < datetime.utcnow():
+            raise HTTPException(status_code=400, detail="This join code has expired")
+        trip = db.query(Trip).filter(Trip.trip_id == invite.trip_id).first()
+    else:
+        # 2. Fallback: match directly by Trip ID / Team Access Code (case-insensitive)
+        trip = db.query(Trip).filter(
+            (Trip.trip_id == raw_code) | (func.lower(Trip.trip_id) == clean_lower)
+        ).first()
+
     if not trip:
-        raise HTTPException(status_code=404, detail="Associated trip not found")
-    
-    if trip.status == "draft":
+        raise HTTPException(status_code=404, detail="Invalid or expired trip join code")
+
+    trip_id = trip.trip_id
+
+    if (trip.status or "").strip().lower() == "draft":
         raise HTTPException(status_code=400, detail="Cannot join a draft trip")
-    
-    # Check if user is already a member
+
+    # Check if user is already owner or member
     existing_member = db.query(TripMember).filter(
         TripMember.trip_id == trip_id,
         TripMember.user_id == current_user.user_id
     ).first()
-    if existing_member:
-        raise HTTPException(status_code=409, detail="You are already a member of this trip")
-    
+    if existing_member or trip.owner_user_id == current_user.user_id:
+        return JoinRequestResponse(
+            requestId=existing_member.member_id if existing_member else "owner",
+            tripId=trip_id,
+            userId=current_user.user_id,
+            status="already_member",
+            message="You are already a member of this trip",
+            createdAt=str(datetime.utcnow()),
+            autoApproved=True,
+        )
+
     # Check for existing pending request
     existing_req = db.query(JoinRequest).filter(
         JoinRequest.trip_id == trip_id,
         JoinRequest.user_id == current_user.user_id
     ).first()
-    
+
     if existing_req and existing_req.status == "pending":
         return JoinRequestResponse(
             requestId=existing_req.request_id,
@@ -1006,22 +1030,24 @@ async def join_trip_by_code(
             createdAt=str(existing_req.created_at),
             autoApproved=False
         )
-    
+
     request_id = generate_id("jrq_")
-    
-    # Mode NA: auto-approve immediately
-    if trip.mode == "Mode NA":
+    mode_norm = (trip.mode or "Mode NA").strip().lower()
+    is_mode_a = mode_norm in ["mode a", "mode_a", "admin"] or mode_norm.startswith("mode a ")
+
+    # Mode NA (and any non-Mode-A default): auto-approve immediately
+    if not is_mode_a:
         new_member = TripMember(
             member_id=generate_id("tmb_"),
             trip_id=trip_id,
             user_id=current_user.user_id,
             role="editor",
             share_weight=Decimal("1.000"),
-            invited_by_user_id=invite.created_by_user_id,
+            invited_by_user_id=invite.created_by_user_id if invite else trip.owner_user_id,
             status="active",
         )
         db.add(new_member)
-        
+
         if existing_req:
             existing_req.status = "approved"
             existing_req.updated_at = datetime.utcnow()
@@ -1035,9 +1061,9 @@ async def join_trip_by_code(
                 reviewed_by=None
             )
             db.add(join_req)
-        
+
         db.commit()
-        
+
         return JoinRequestResponse(
             requestId=request_id,
             tripId=trip_id,
@@ -1355,5 +1381,147 @@ async def patch_trip(
     db.commit()
     db.refresh(trip)
     return {"status": "success", "tripId": trip_id}
+
+
+def _delete_trip_cascade(db: Session, trip: Trip) -> None:
+    """Deletes a trip and all dependent child records in safe FK order."""
+    trip_id = trip.trip_id
+
+    # 1. Chat messages & replies / attachments
+    msg_ids = [
+        m[0] for m in db.query(TripChatMessage.message_id).filter(TripChatMessage.trip_id == trip_id).all()
+    ]
+    if msg_ids:
+        db.query(ChatMessageReply).filter(ChatMessageReply.message_id.in_(msg_ids)).delete(synchronize_session=False)
+        db.query(ChatMessageAttachment).filter(ChatMessageAttachment.message_id.in_(msg_ids)).delete(synchronize_session=False)
+        db.query(TripChatMessage).filter(TripChatMessage.message_id.in_(msg_ids)).delete(synchronize_session=False)
+
+    # 2. Photos & recognized faces
+    photo_ids = [p[0] for p in db.query(Photo.photo_id).filter(Photo.trip_id == trip_id).all()]
+    if photo_ids:
+        db.query(PhotoPerson).filter(PhotoPerson.photo_id.in_(photo_ids)).delete(synchronize_session=False)
+        db.query(Photo).filter(Photo.photo_id.in_(photo_ids)).delete(synchronize_session=False)
+
+    # 3. Itineraries, items, proposals, votes, branches, consensus, revisions
+    itin_ids = [it[0] for it in db.query(Itinerary.itinerary_id).filter(Itinerary.trip_id == trip_id).all()]
+    item_ids = [
+        it[0] for it in db.query(ItineraryItem.item_id).filter(ItineraryItem.itinerary_id.in_(itin_ids)).all()
+    ] if itin_ids else []
+
+    prp_ids = set()
+    if itin_ids:
+        prp_ids.update(p[0] for p in db.query(Proposal.proposal_id).filter(Proposal.itinerary_id.in_(itin_ids)).all())
+    if item_ids:
+        prp_ids.update(p[0] for p in db.query(Proposal.proposal_id).filter(Proposal.target_item_id.in_(item_ids)).all())
+    if prp_ids:
+        prp_list = list(prp_ids)
+        db.query(Vote).filter(Vote.proposal_id.in_(prp_list)).delete(synchronize_session=False)
+        db.query(Proposal).filter(Proposal.proposal_id.in_(prp_list)).delete(synchronize_session=False)
+
+    if item_ids:
+        branch_ids = [b[0] for b in db.query(Branch.branch_id).filter(Branch.item_id.in_(item_ids)).all()]
+        if branch_ids:
+            db.query(BranchMember).filter(BranchMember.branch_id.in_(branch_ids)).delete(synchronize_session=False)
+            db.query(Branch).filter(Branch.branch_id.in_(branch_ids)).update(
+                {Branch.parent_branch_id: None}, synchronize_session=False
+            )
+            db.query(Branch).filter(Branch.branch_id.in_(branch_ids)).delete(synchronize_session=False)
+        db.query(SlotConsensus).filter(SlotConsensus.item_id.in_(item_ids)).delete(synchronize_session=False)
+        db.query(RevisionHistory).filter(RevisionHistory.item_id.in_(item_ids)).delete(synchronize_session=False)
+        db.query(ItineraryItem).filter(ItineraryItem.item_id.in_(item_ids)).delete(synchronize_session=False)
+
+    if itin_ids:
+        db.query(Itinerary).filter(Itinerary.itinerary_id.in_(itin_ids)).delete(synchronize_session=False)
+
+    # 4. Invites, join requests, members, and trip shell
+    db.query(JoinRequest).filter(JoinRequest.trip_id == trip_id).delete(synchronize_session=False)
+    db.query(TripInviteCode).filter(TripInviteCode.trip_id == trip_id).delete(synchronize_session=False)
+    db.query(TripMember).filter(TripMember.trip_id == trip_id).delete(synchronize_session=False)
+    db.delete(trip)
+
+
+@router.post("/api/trips/{trip_id}/exit")
+async def exit_trip(
+    trip_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Removes the current user from the trip; transfers ownership if other members exist or deletes if sole member."""
+    trip = db.query(Trip).filter(Trip.trip_id == trip_id).first()
+    if not trip:
+        raise HTTPException(status_code=404, detail="Trip not found")
+
+    member = db.query(TripMember).filter(
+        TripMember.trip_id == trip_id,
+        TripMember.user_id == current_user.user_id,
+    ).first()
+    is_owner = trip.owner_user_id == current_user.user_id or (member and member.role == "owner")
+
+    if not member and not is_owner:
+        raise HTTPException(status_code=404, detail="You are not a member of this trip")
+
+    if is_owner:
+        other_member = (
+            db.query(TripMember)
+            .filter(
+                TripMember.trip_id == trip_id,
+                TripMember.user_id != current_user.user_id,
+            )
+            .order_by(TripMember.joined_at.asc())
+            .first()
+        )
+        if not other_member:
+            _delete_trip_cascade(db, trip)
+            db.commit()
+            return {"status": "deleted", "tripId": trip_id, "deletedTrip": True}
+
+        other_member.role = "owner"
+        trip.owner_user_id = other_member.user_id
+
+    # Remove branch memberships, join requests, and trip membership for leaving user
+    itin_ids = [it[0] for it in db.query(Itinerary.itinerary_id).filter(Itinerary.trip_id == trip_id).all()]
+    if itin_ids:
+        item_ids = [it[0] for it in db.query(ItineraryItem.item_id).filter(ItineraryItem.itinerary_id.in_(itin_ids)).all()]
+        if item_ids:
+            branch_ids = [b[0] for b in db.query(Branch.branch_id).filter(Branch.item_id.in_(item_ids)).all()]
+            if branch_ids:
+                db.query(BranchMember).filter(
+                    BranchMember.branch_id.in_(branch_ids),
+                    BranchMember.user_id == current_user.user_id,
+                ).delete(synchronize_session=False)
+
+    db.query(JoinRequest).filter(
+        JoinRequest.trip_id == trip_id,
+        JoinRequest.user_id == current_user.user_id,
+    ).delete(synchronize_session=False)
+    if member:
+        db.delete(member)
+
+    db.commit()
+    return {"status": "exited", "tripId": trip_id, "deletedTrip": False}
+
+
+@router.delete("/api/trips/{trip_id}")
+async def delete_trip(
+    trip_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Permanently deletes a trip and all associated data (trip owner only)."""
+    trip = db.query(Trip).filter(Trip.trip_id == trip_id).first()
+    if not trip:
+        raise HTTPException(status_code=404, detail="Trip not found")
+
+    owner_member = db.query(TripMember).filter(
+        TripMember.trip_id == trip_id,
+        TripMember.user_id == current_user.user_id,
+        TripMember.role == "owner",
+    ).first()
+    if trip.owner_user_id != current_user.user_id and not owner_member:
+        raise HTTPException(status_code=403, detail="Only the trip owner can delete this trip")
+
+    _delete_trip_cascade(db, trip)
+    db.commit()
+    return {"status": "deleted", "tripId": trip_id}
 
 

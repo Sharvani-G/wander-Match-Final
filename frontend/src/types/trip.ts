@@ -59,6 +59,7 @@ export interface Trip {
   startDate: string
   endDate: string
   partySize: number
+  memberCount?: number
   mode: 'Mode A' | 'Mode NA'
   status: string
   homeCurrency: string
