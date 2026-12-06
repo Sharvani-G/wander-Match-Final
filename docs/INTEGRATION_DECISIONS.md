@@ -98,7 +98,12 @@
 - **CONFIRMED (`docs/PANCHAMI.md` §0.C & §7):**
   - All database transactions and atomic CAS concurrency (`itineraries.version`) execute inside Sharvani's domain services (`backend/app/services/`).
   - Panchami's routers pass `db: Session = Depends(get_db)` in-process and trigger `ws_manager.broadcast_to_trip(...)` **strictly after** the domain transaction commits.
-  - WebSocket connection hardening (`?token=...`, `4401`/`4403` close codes, camelCase `resyncSnapshot`, dual `aiRecommendationReady` + `aiPlanGenerated` broadcast) is owned by Panchami in `backend/app/websocket_manager.py` (Phase 2).
+  - **Phase 2 Implemented on `panch-api` (`backend/app/websocket_manager.py`):**
+    - `verify_websocket_token` removes the hardcoded `"sk_test_default"` fallback; verifies HS256 only when `CLERK_SECRET_KEY` is explicitly configured and RS256 JWKS when `CLERK_JWKS_URL` is configured.
+    - `authenticate_and_connect` closes with `4401` on missing/malformed/expired/invalid tokens, `4403` on forged `path_user_id != sub` or non-membership/pending membership, and delivers canonical camelCase `resyncSnapshot` (`tripId`, `userId`, `snapshot` with Decimal-string `costDelta`).
+    - `broadcast_event` and `broadcast_ai_plan` emit canonical camelCase envelopes (`voteCast`, `proposalCreated`, `slotStatusChanged`, and dual `aiRecommendationReady` + `aiPlanGenerated`), isolate broadcasts by `tripId`, and remove failed clients on send errors.
+- **CONFIRMED (`origin/niki-ui` Frontend WS Mismatch):**
+  - `origin/niki-ui:frontend/src/lib/websocket.ts` and `TripContext.tsx` currently connect to `${WS_BASE}/ws/trips/${trpId}/${usrId}` **without `?token=...`** and handle `voteCast`, `proposalCreated`, `branchConfirmed`, `slotStatusChanged`, `aiPlanGenerated` (without `resyncSnapshot` or `aiRecommendationReady`). Frontend `?token=` alignment is required in Phase 6.
 
 ---
 
@@ -137,3 +142,62 @@
 - `CheckTimerRequest` rejects `advance_minutes` and `check_timer` handles `closes_at=None` safely.
 - Routers delegate strictly to DI service seams (`Fake*Service` in Level 1 tests) with zero DB, LLM, or worker dependencies and return §12 RFC 7807 error payloads.
 - All commits stay on `panch-api` with zero edits to teammate-owned files.
+
+---
+
+## 12. Phase 2.1 Integration Decision Register
+
+### `IDR-001` — Canonical Trip Membership Status Rule (`"active"` and `"accepted"`)
+- **Date:** 2026-12-06
+- **Status:** Implemented
+- **Problem & Evidence:** `backend/app/models/provided.py:L84` defaults `TripMember.status` to `"active"`, and `backend/app/routers/trips.py:L74, L284, L425, L535, L676, L900` inserts `TripMember(status="active")`, while `docs/PANCHAMI.md` and `origin/niki-ui:consensus.py:L124` reference `"accepted"` / `in_(["active", "accepted"])`. Checking only `"accepted"` would lock out legitimate trip members created via `trips.py`.
+- **Chosen Approach:** Define `ACTIVE_MEMBER_STATUSES = ("active", "accepted")` in `backend/app/dependencies.py` and share it across `verify_trip_member` (HTTP) and `ConnectionManager.is_user_authorized` (WebSocket).
+- **Alternatives Considered:** (1) Check only `"accepted"` (breaks `trips.py` members); (2) Allow any `TripMember` row regardless of status (security flaw: would authorize `"pending"` or `"rejected"` members).
+- **Reason:** Aligns HTTP and WebSocket authorization with Sharvani's model default and `trips.py` while strictly rejecting `"pending"`, `"rejected"`, `"removed"`, and non-members.
+- **Panchami-Owned Files Affected:** `backend/app/dependencies.py`, `backend/app/websocket_manager.py`, `backend/tests/test_authorization_phase1d2.py`, `backend/tests/test_websocket_phase2.py`.
+- **Integration Consequences:** Members created by `trips.py` (`status="active"`) and fixtures using `"accepted"` both authenticate uniformly across HTTP and WebSocket.
+- **Remaining Dependencies / Risks:** None on `panch-api`; Sharvani's future `trip_service.py` should use the same `("active", "accepted")` or standardize on one canonical value.
+
+### `IDR-002` — WebSocket Event Payload Compatibility (`consensus.py` → `TripContext.tsx`)
+- **Date:** 2026-12-06
+- **Status:** Implemented
+- **Problem & Evidence:** `consensus.py` previously called `ws_manager.broadcast_to_trip` with snake_case keys (`trip_id`, `itm_id`, `proposal_id`, `slot_status: "confirmed"`), whereas `origin/niki-ui:frontend/src/context/TripContext.tsx` reads camelCase (`event.prpId`, `event.usrId`, `event.value`, `event.comment`, `event.slotStatus`, `event.itmId`, `event.proposal.itnId`).
+- **Chosen Approach:** Convert all 9 `consensus.py` broadcasts to `ws_manager.broadcast_event(...)` / `ws_manager.broadcast_ai_plan(...)` emitting camelCase envelopes (`tripId`, `itmId`, `prpId`, `usrId`, `slotStatus` uppercase, `costDelta` Decimal string) strictly after `db.commit()`.
+- **Alternatives Considered:** Leaving snake_case broadcasts in `consensus.py` (breaks live UI updates in `TripContext.tsx`).
+- **Reason:** Satisfies `docs/PANCHAMI.md` §4.2/§4.4 and `TripContext.tsx` consumers without inventing unverified fields or touching `frontend/`.
+- **Panchami-Owned Files Affected:** `backend/app/routers/consensus.py`, `backend/tests/test_websocket_phase2.py`.
+- **Integration Consequences:** Frontend `TripContext.tsx` receives matching camelCase event fields when connected.
+- **Remaining Dependencies / Risks:** `branchConfirmed` is not yet produced because `/api/branches/*` is Phase 5 scope (if/when implemented by Sharvani or Panchami, it must emit `ws_manager.broadcast_event(..., "branchConfirmed", ...)`).
+
+### `IDR-003` — WebSocket Event Naming & AI Dual-Alias Policy
+- **Date:** 2026-12-06
+- **Status:** Implemented
+- **Problem & Evidence:** `consensus.py` emitted only `aiRecommendationReady`, whereas `origin/niki-ui:TripContext.tsx:L121` only handles `aiPlanGenerated`.
+- **Chosen Approach:** `ws_manager.broadcast_ai_plan` emits both `aiRecommendationReady` and `aiPlanGenerated` with identical camelCase payloads per `docs/PANCHAMI.md` §0.1.
+- **Alternatives Considered:** Emitting only one event name (breaks either `docs/PANCHAMI.md` consumers or `TripContext.tsx`).
+- **Reason:** Zero-risk dual-alias compatibility until frontend and backend converge.
+- **Panchami-Owned Files Affected:** `backend/app/websocket_manager.py`, `backend/app/routers/consensus.py`.
+- **Integration Consequences:** Both event consumers are satisfied.
+- **Remaining Dependencies / Risks:** None.
+
+### `IDR-004` — Resync Snapshot Compatibility (`resyncSnapshot`)
+- **Date:** 2026-12-06
+- **Status:** Implemented (Frontend Consumer Pending)
+- **Problem & Evidence:** `TripContext.tsx` on `origin/niki-ui` does not currently handle `resyncSnapshot`, instead re-fetching `GET /api/trips/{trpId}` on reconnect (`TripContext.tsx:L166–172`).
+- **Chosen Approach:** `ConnectionManager.authenticate_and_connect` immediately delivers canonical camelCase `resyncSnapshot` (`type`, `tripId`, `userId`, `snapshot` with Decimal-string `costDelta` and zero ORM objects/secrets/embeddings).
+- **Alternatives Considered:** Omitting `resyncSnapshot` (violates `docs/PANCHAMI.md` §7 and §13 Phase 2).
+- **Reason:** Preserves authoritative backend resync contract; frontend can adopt `resyncSnapshot` in Phase 6 without backend changes.
+- **Panchami-Owned Files Affected:** `backend/app/websocket_manager.py`, `backend/tests/test_websocket_phase2.py`.
+- **Integration Consequences:** Safe no-op (`default: break`) in `TripContext.tsx` until Nikitha wires `case 'resyncSnapshot':`.
+- **Remaining Dependencies / Risks:** Frontend `resyncSnapshot` handler is a Nikitha-owned Phase 6 task.
+
+### `IDR-005` — WebSocket Token Authentication vs. Frontend URL Construction
+- **Date:** 2026-12-06
+- **Status:** Implemented (Frontend Token Query Pending)
+- **Problem & Evidence:** `origin/niki-ui:frontend/src/lib/websocket.ts:L21` and `TripContext.tsx:L148` connect to `${WS_BASE}/ws/trips/${trpId}/${usrId}` without `?token=...`, while `clerk_auth.py` has an insecure `"usr_demo_owner"` fallback.
+- **Chosen Approach:** `verify_websocket_token` enforces real HS256 (only when `CLERK_SECRET_KEY` is configured) or RS256 JWKS (`CLERK_JWKS_URL`) verification, rejecting missing/invalid/expired tokens with `4401` and unauthorized/forged connections with `4403` before `accept()`.
+- **Alternatives Considered:** Allowing unauthenticated WebSocket connections or copying `clerk_auth.py`'s demo fallback (unacceptable security regression).
+- **Reason:** Preserves strict WebSocket authentication per `docs/PANCHAMI.md` §7.
+- **Panchami-Owned Files Affected:** `backend/app/websocket_manager.py`, `backend/tests/test_websocket_phase2.py`.
+- **Integration Consequences:** `origin/niki-ui` WebSocket connections will receive `4401` until Nikitha appends `?token=${token}` in Phase 6.
+- **Remaining Dependencies / Risks:** Live Clerk RS256 JWKS verification remains pending runtime verification with real Clerk credentials.

@@ -169,21 +169,24 @@ async def create_proposal(
     db.commit()
     db.refresh(proposal)
 
-    # Broadcast to trip room
-    await ws_manager.broadcast_to_trip(trip.trip_id, {
-        "type": "proposalCreated",
-        "trip_id": trip.trip_id,
-        "itm_id": req.itm_id,
-        "proposal": {
-            "proposal_id": proposal.proposal_id,
-            "title": proposal.title,
-            "rationale": proposal.rationale,
-            "cost_delta": float(proposal.cost_delta) if proposal.cost_delta is not None else 0.0,
-            "currency": proposal.currency,
-            "status": proposal.status,
-            "proposed_by_user_id": proposal.proposed_by_user_id,
-        }
-    })
+    # Broadcast canonical camelCase event to trip room
+    await ws_manager.broadcast_event(
+        trip.trip_id,
+        "proposalCreated",
+        {
+            "itmId": req.itm_id,
+            "proposal": {
+                "prpId": proposal.proposal_id,
+                "itnId": req.itm_id,
+                "proposedByUserId": proposal.proposed_by_user_id,
+                "title": proposal.title,
+                "rationale": proposal.rationale,
+                "costDelta": f"{proposal.cost_delta:.2f}" if proposal.cost_delta is not None else "0.00",
+                "currency": proposal.currency,
+                "status": proposal.status,
+            },
+        },
+    )
 
     return {
         "message": "Proposal created. Status is IN_CONSENSUS.",
@@ -386,27 +389,35 @@ async def cast_vote(
     db.commit()
 
     # Broadcast voteCast and status changed
-    await ws_manager.broadcast_to_trip(trip.trip_id, {
-        "type": "voteCast",
-        "trip_id": trip.trip_id,
-        "itm_id": item.item_id,
-        "proposal_id": proposal.proposal_id,
-        "total_votes": len(all_votes),
-        "yes_count": len(yes_votes),
-        "no_count": len(no_votes),
-        "unanimous_confirmed": unanimous_confirmed,
-        "slot_status": consensus.slot_status,
-    })
+    last_vote = votes_in[-1]
+    await ws_manager.broadcast_event(
+        trip.trip_id,
+        "voteCast",
+        {
+            "itmId": item.item_id,
+            "prpId": proposal.proposal_id,
+            "usrId": current_user.user_id,
+            "value": last_vote.value.lower(),
+            "comment": last_vote.comment,
+            "totalVotes": len(all_votes),
+            "yesCount": len(yes_votes),
+            "noCount": len(no_votes),
+            "unanimousConfirmed": unanimous_confirmed,
+            "slotStatus": (consensus.slot_status or "IN_CONSENSUS").upper(),
+        },
+    )
 
     if unanimous_confirmed:
-        await ws_manager.broadcast_to_trip(trip.trip_id, {
-            "type": "slotStatusChanged",
-            "trip_id": trip.trip_id,
-            "itm_id": item.item_id,
-            "slot_status": "confirmed",
-            "accepted_proposal_id": proposal.proposal_id,
-            "title": item.title,
-        })
+        await ws_manager.broadcast_event(
+            trip.trip_id,
+            "slotStatusChanged",
+            {
+                "itmId": item.item_id,
+                "slotStatus": "CONFIRMED",
+                "acceptedProposalId": proposal.proposal_id,
+                "title": item.title,
+            },
+        )
 
     return {
         "status": "success",
@@ -477,12 +488,10 @@ async def mode_a_invoke_ai(
     consensus.updated_at = datetime.now(timezone.utc)
     db.commit()
 
-    await ws_manager.broadcast_to_trip(trip.trip_id, {
-        "type": "aiRecommendationReady",
-        "trip_id": trip.trip_id,
-        "itm_id": req.itm_id,
-        "recommendation": recommendation
-    })
+    await ws_manager.broadcast_ai_plan(
+        trip.trip_id,
+        {"itmId": req.itm_id, "recommendation": recommendation},
+    )
 
     return {
         "status": "advisory_ready",
@@ -527,13 +536,11 @@ async def mode_a_accept(
     item.status = "confirmed"
     db.commit()
 
-    await ws_manager.broadcast_to_trip(trip.trip_id, {
-        "type": "slotStatusChanged",
-        "trip_id": trip.trip_id,
-        "itm_id": req.itm_id,
-        "slot_status": "confirmed",
-        "title": item.title
-    })
+    await ws_manager.broadcast_event(
+        trip.trip_id,
+        "slotStatusChanged",
+        {"itmId": req.itm_id, "slotStatus": "CONFIRMED", "title": item.title},
+    )
 
     return {"status": "confirmed", "itm_id": req.itm_id, "title": item.title}
 
@@ -585,16 +592,18 @@ async def mode_a_force_branch(
     db.add(branch_b)
     db.commit()
 
-    await ws_manager.broadcast_to_trip(trip.trip_id, {
-        "type": "slotStatusChanged",
-        "trip_id": trip.trip_id,
-        "itm_id": req.itm_id,
-        "slot_status": "branched",
-        "branches": [
-            {"branch_id": branch_a.branch_id, "title": branch_a.title},
-            {"branch_id": branch_b.branch_id, "title": branch_b.title},
-        ]
-    })
+    await ws_manager.broadcast_event(
+        trip.trip_id,
+        "slotStatusChanged",
+        {
+            "itmId": req.itm_id,
+            "slotStatus": "BRANCHED",
+            "branches": [
+                {"branchId": branch_a.branch_id, "title": branch_a.title},
+                {"branchId": branch_b.branch_id, "title": branch_b.title},
+            ],
+        },
+    )
 
     return {
         "status": "branched",
@@ -634,13 +643,15 @@ async def mode_a_extend(
 
     db.commit()
 
-    await ws_manager.broadcast_to_trip(trip.trip_id, {
-        "type": "slotStatusChanged",
-        "trip_id": trip.trip_id,
-        "itm_id": req.itm_id,
-        "slot_status": consensus.slot_status,
-        "current_round": consensus.current_round,
-    })
+    await ws_manager.broadcast_event(
+        trip.trip_id,
+        "slotStatusChanged",
+        {
+            "itmId": req.itm_id,
+            "slotStatus": (consensus.slot_status or "IN_CONSENSUS").upper(),
+            "currentRound": consensus.current_round,
+        },
+    )
 
     return {"status": "extended", "itm_id": req.itm_id, "current_round": consensus.current_round}
 
@@ -683,13 +694,11 @@ async def mode_a_direct_confirm(
 
     db.commit()
 
-    await ws_manager.broadcast_to_trip(trip.trip_id, {
-        "type": "slotStatusChanged",
-        "trip_id": trip.trip_id,
-        "itm_id": req.itm_id,
-        "slot_status": "confirmed",
-        "title": item.title,
-    })
+    await ws_manager.broadcast_event(
+        trip.trip_id,
+        "slotStatusChanged",
+        {"itmId": req.itm_id, "slotStatus": "CONFIRMED", "title": item.title},
+    )
 
     return {"status": "confirmed", "itm_id": req.itm_id, "title": item.title}
 
@@ -730,12 +739,10 @@ async def consensus_reconcile(
             "closes_at": (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(),
         }
 
-        await ws_manager.broadcast_to_trip(trip.trip_id, {
-            "type": "aiRecommendationReady",
-            "trip_id": trip.trip_id,
-            "itm_id": item.item_id,
-            "recommendation": compromise
-        })
+        await ws_manager.broadcast_ai_plan(
+            trip.trip_id,
+            {"itmId": item.item_id, "recommendation": compromise},
+        )
 
         return compromise
 
@@ -774,14 +781,16 @@ async def check_timer(
             consensus.updated_at = datetime.now(timezone.utc)
         db.commit()
 
-        await ws_manager.broadcast_to_trip(trip.trip_id, {
-            "type": "slotStatusChanged",
-            "trip_id": trip.trip_id,
-            "itm_id": item.item_id,
-            "slot_status": "confirmed",
-            "title": item.title,
-            "reason": "10-minute timer expired with zero NO votes"
-        })
+        await ws_manager.broadcast_event(
+            trip.trip_id,
+            "slotStatusChanged",
+            {
+                "itmId": item.item_id,
+                "slotStatus": "CONFIRMED",
+                "title": item.title,
+                "reason": "10-minute timer expired with zero NO votes",
+            },
+        )
 
     return {
         "proposal_id": proposal.proposal_id,

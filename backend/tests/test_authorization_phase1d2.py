@@ -264,15 +264,17 @@ def test_add_trip_photo_and_membership_statuses_with_real_sqlite_queries():
     try:
         owner = User(user_id="usr_owner", display_name="Owner", email="owner@example.com")
         accepted = User(user_id="usr_accepted", display_name="Accepted", email="acc@example.com")
+        active = User(user_id="usr_active", display_name="Active", email="act@example.com")
         pending = User(user_id="usr_pending", display_name="Pending", email="pend@example.com")
         rejected = User(user_id="usr_rejected", display_name="Rejected", email="rej@example.com")
         outsider = User(user_id="usr_outsider", display_name="Outsider", email="out@example.com")
         trip = Trip(trip_id="trp_real_1", owner_user_id="usr_owner", title="Kyoto")
 
-        db.add_all([owner, accepted, pending, rejected, outsider, trip])
+        db.add_all([owner, accepted, active, pending, rejected, outsider, trip])
         db.add_all(
             [
                 TripMember(member_id="tmb_1", trip_id="trp_real_1", user_id="usr_accepted", role="editor", status="accepted"),
+                TripMember(member_id="tmb_1b", trip_id="trp_real_1", user_id="usr_active", role="editor", status="active"),
                 TripMember(member_id="tmb_2", trip_id="trp_real_1", user_id="usr_pending", role="editor", status="pending"),
                 TripMember(member_id="tmb_3", trip_id="trp_real_1", user_id="usr_rejected", role="editor", status="rejected"),
             ]
@@ -293,11 +295,12 @@ def test_add_trip_photo_and_membership_statuses_with_real_sqlite_queries():
         assert res_owner.json()["uploaderId"] == "usr_owner"
         assert res_owner.json()["photoUrl"] == "https://example.com/photo.jpg"
 
-        # Accepted member -> 200
-        app.dependency_overrides[get_current_user] = lambda: accepted
-        res_acc = client.post("/api/trips/trp_real_1/photos", json=payload)
-        assert res_acc.status_code == 200
-        assert res_acc.json()["uploaderId"] == "usr_accepted"
+        # Accepted and active members -> 200
+        for member in (accepted, active):
+            app.dependency_overrides[get_current_user] = lambda u=member: u
+            res_mem = client.post("/api/trips/trp_real_1/photos", json=payload)
+            assert res_mem.status_code == 200
+            assert res_mem.json()["uploaderId"] == member.user_id
 
         # Pending, rejected, and non-member -> 403
         for user in (pending, rejected, outsider):

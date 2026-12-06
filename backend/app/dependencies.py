@@ -9,9 +9,11 @@ from sqlalchemy.orm import Session
 from .database import get_db
 from .models.provided import Trip, TripMember
 
+ACTIVE_MEMBER_STATUSES = ("active", "accepted")
+
 
 def verify_trip_member(db: Session, trip_id: str, user_id: str) -> Trip:
-    """Verify trip exists and user is its owner or an accepted member."""
+    """Verify trip exists and user is its owner or an active/accepted member."""
     trip = db.query(Trip).filter(Trip.trip_id == trip_id).first()
     if not trip:
         raise HTTPException(
@@ -23,7 +25,7 @@ def verify_trip_member(db: Session, trip_id: str, user_id: str) -> Trip:
     member = db.query(TripMember).filter(
         TripMember.trip_id == trip_id,
         TripMember.user_id == user_id,
-        TripMember.status == "accepted",
+        TripMember.status.in_(ACTIVE_MEMBER_STATUSES),
     ).first()
     if not member:
         raise HTTPException(
