@@ -3,16 +3,22 @@ from decimal import Decimal
 from typing import Any, Dict, List, Optional, Union
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.orm import Session
 
 from ..database import get_db
-from ..dependencies import verify_trip_member
-from ..errors import RFC7807ValidationRoute
+from ..dependencies import (
+    get_consensus_service,
+    get_proposal_service,
+    get_voting_service,
+    verify_trip_member,
+)
+from ..errors import RFC7807ValidationRoute, pydantic_validation_error_to_problem_response
 from ..models.provided import Trip, TripMember, Itinerary, ItineraryItem, Proposal, Vote, User
 from ..models.additive import SlotConsensus, Branch, BranchMember, RevisionHistory
-from ..schemas.proposal import CheckTimerRequest
+from ..schemas.proposal import CheckTimerRequest, ProposalCreate
+from ..schemas.vote import VoteCreate
 from ..services.clerk_auth import get_current_user
 from ..websocket_manager import ws_manager
 
@@ -123,67 +129,47 @@ def _verify_owner(trip: Trip, user_id: str):
 
 @router.post("/proposals")
 async def create_proposal(
-    req: CreateProposalRequest,
+    req: ProposalCreate,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    proposal_service: Any = Depends(get_proposal_service),
 ):
-    """Submits an initial activity proposal for a slot. closes_at starts as NULL in Mode A or Mode NA until NO."""
+    """Delegate proposal creation to ProposalDomainService and broadcast post-commit."""
     actor_id = current_user.user_id
     item, itinerary, trip = _get_item_and_trip(db, req.itm_id)
     _verify_member(db, trip.trip_id, actor_id)
 
-    prp_id = generate_id("prp")
-    proposal = Proposal(
-        proposal_id=prp_id,
+    result = proposal_service.create_slot_proposal(
+        db=db,
         itinerary_id=itinerary.itinerary_id,
-        proposed_by_user_id=actor_id,
-        action="replace",
         target_item_id=req.itm_id,
+        proposing_user_id=actor_id,
         title=req.title,
-        rationale=req.rationale or "",
-        cost_delta=Decimal(str(req.cost_delta or 0.0)),
-        currency=req.currency or "USD",
-        status="open",
-        created_at=datetime.now(timezone.utc),
-        updated_at=datetime.now(timezone.utc),
+        rationale=req.rationale,
+        cost_delta=Decimal(req.cost_delta),
+        currency=req.currency,
+        entity_type=req.entity_type,
+        entity_id=req.entity_id,
     )
-    db.add(proposal)
 
-    consensus = db.query(SlotConsensus).filter(SlotConsensus.item_id == req.itm_id).first()
-    if not consensus:
-        consensus = SlotConsensus(
-            consensus_id=generate_id("cns"),
-            item_id=req.itm_id,
-            slot_status="in_consensus",
-            current_round=1,
-            consensus_cycle=1,
-            created_at=datetime.now(timezone.utc),
-            updated_at=datetime.now(timezone.utc),
-        )
-        db.add(consensus)
-    else:
-        consensus.slot_status = "in_consensus"
-        consensus.current_round = (consensus.current_round or 0) + 1
-        consensus.updated_at = datetime.now(timezone.utc)
+    prp_id = result["proposal_id"]
+    cost_delta_str = str(result.get("cost_delta", req.cost_delta))
 
-    db.commit()
-    db.refresh(proposal)
-
-    # Broadcast canonical camelCase event to trip room
+    # Broadcast canonical camelCase event strictly after service commit succeeds
     await ws_manager.broadcast_event(
         trip.trip_id,
         "proposalCreated",
         {
             "itmId": req.itm_id,
             "proposal": {
-                "prpId": proposal.proposal_id,
+                "prpId": prp_id,
                 "itnId": req.itm_id,
-                "proposedByUserId": proposal.proposed_by_user_id,
-                "title": proposal.title,
-                "rationale": proposal.rationale,
-                "costDelta": f"{proposal.cost_delta:.2f}" if proposal.cost_delta is not None else "0.00",
-                "currency": proposal.currency,
-                "status": proposal.status,
+                "proposedByUserId": result.get("proposed_by_user_id", actor_id),
+                "title": result.get("title", req.title),
+                "rationale": result.get("rationale", req.rationale),
+                "costDelta": cost_delta_str,
+                "currency": result.get("currency", req.currency),
+                "status": result.get("status", "open"),
             },
         },
     )
@@ -191,16 +177,18 @@ async def create_proposal(
     return {
         "message": "Proposal created. Status is IN_CONSENSUS.",
         "proposal": {
-            "proposal_id": proposal.proposal_id,
-            "itm_id": proposal.target_item_id,
-            "title": proposal.title,
-            "rationale": proposal.rationale,
-            "cost_delta": float(proposal.cost_delta) if proposal.cost_delta is not None else 0.0,
-            "currency": proposal.currency,
-            "status": proposal.status,
-            "proposed_by_user_id": proposal.proposed_by_user_id,
-            "created_at": proposal.created_at.isoformat(),
-        }
+            "proposal_id": prp_id,
+            "itm_id": result.get("target_item_id", req.itm_id),
+            "itinerary_id": result.get("itinerary_id", itinerary.itinerary_id),
+            "title": result.get("title", req.title),
+            "rationale": result.get("rationale", req.rationale),
+            "cost_delta": cost_delta_str,
+            "currency": result.get("currency", req.currency),
+            "consensus_cycle": result.get("consensus_cycle", 1),
+            "status": result.get("status", "open"),
+            "action": result.get("action", "replace"),
+            "proposed_by_user_id": result.get("proposed_by_user_id", actor_id),
+        },
     }
 
 
@@ -286,124 +274,64 @@ def get_slot_history(
 
 @router.post("/votes")
 async def cast_vote(
-    req: Union[CastVoteRequest, List[CastVoteRequest]],
+    req: VoteCreate,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    voting_service: Any = Depends(get_voting_service),
 ):
     """
-    Casts one or more votes on a proposal.
-    - Pass single vote or list.
-    - If all members vote YES: confirms immediately (fast-path)!
-    - In Mode NA: First NO starts 10-minute timer.
-    - In Mode A: NO votes do NOT start a timer; admin retains final say.
+    Delegate binary vote casting (AC-VOT-02) to VotingDomainService and broadcast post-commit.
+    Note: VotingDomainService strictly requires TripMember.status == 'active' and role != 'viewer'.
     """
-    is_batch_list = isinstance(req, list)
-    votes_in = [req] if isinstance(req, CastVoteRequest) else req
-    if not votes_in:
-        raise HTTPException(status_code=400, detail="Empty vote list")
-
-    first_req = votes_in[0]
-    proposal = db.query(Proposal).filter(Proposal.proposal_id == first_req.prp_id).first()
+    proposal = db.query(Proposal).filter(Proposal.proposal_id == req.prp_id).first()
     if not proposal:
-        raise HTTPException(status_code=404, detail=f"Proposal '{first_req.prp_id}' not found")
+        raise HTTPException(status_code=404, detail=f"Proposal '{req.prp_id}' not found")
     item, itinerary, trip = _get_item_and_trip(db, proposal.target_item_id)
+    _verify_member(db, trip.trip_id, current_user.user_id)
 
-    # Get total trip member count (accepted members + owner)
-    accepted_members = db.query(TripMember).filter(
-        TripMember.trip_id == trip.trip_id,
-        TripMember.status == "accepted"
-    ).all()
-    member_ids = set([m.user_id for m in accepted_members] + [trip.owner_user_id])
-    total_members_count = max(len(member_ids), 1)
+    vote_result = voting_service.cast_vote(
+        db=db,
+        proposal_id=req.prp_id,
+        user_id=current_user.user_id,
+        value=req.value,
+        comment=req.comment,
+    )
+
+    summary = voting_service.get_slot_votes_summary(
+        db=db,
+        item_id=item.item_id,
+        requesting_user_id=current_user.user_id,
+    )
+    prp_summary = (summary.get("proposals") or {}).get(req.prp_id, {})
+    yes_count = int(prp_summary.get("yes_votes", 0))
+    no_count = int(prp_summary.get("no_votes", 0))
+    total_votes = yes_count + no_count
 
     consensus = db.query(SlotConsensus).filter(SlotConsensus.item_id == item.item_id).first()
-    if not consensus:
-        consensus = SlotConsensus(
-            consensus_id=generate_id("cns"),
-            item_id=item.item_id,
-            slot_status="in_consensus",
-            current_round=1,
-            consensus_cycle=1,
-            created_at=datetime.now(timezone.utc),
-            updated_at=datetime.now(timezone.utc),
-        )
-        db.add(consensus)
+    slot_status_raw = (getattr(consensus, "slot_status", None) or "IN_CONSENSUS")
+    slot_status_upper = slot_status_raw.upper()
+    unanimous_confirmed = slot_status_upper == "CONFIRMED" or getattr(proposal, "status", None) == "accepted"
 
-    now = datetime.now(timezone.utc)
-    for v_in in votes_in:
-        if is_batch_list and v_in.user_id and v_in.user_id != current_user.user_id:
-            raise HTTPException(status_code=403, detail="Cannot cast votes on behalf of another user")
-        voter_id = current_user.user_id
-        _verify_member(db, trip.trip_id, voter_id)
-        # Check single active vote (retraction / update)
-        existing_vote = db.query(Vote).filter(
-            Vote.proposal_id == proposal.proposal_id,
-            Vote.user_id == voter_id
-        ).first()
-        if existing_vote:
-            existing_vote.value = v_in.value.lower()
-            existing_vote.comment = v_in.comment
-            existing_vote.updated_at = now
-        else:
-            vote = Vote(
-                vote_id=generate_id("vot"),
-                proposal_id=proposal.proposal_id,
-                user_id=voter_id,
-                value=v_in.value.lower(),
-                weight=Decimal("1.0"),
-                comment=v_in.comment,
-                cast_at=now,
-                updated_at=now,
-            )
-            db.add(vote)
+    closes_dt = getattr(consensus, "closes_at", None) or getattr(proposal, "closes_at", None)
+    closes_at_iso = closes_dt.isoformat() if isinstance(closes_dt, datetime) else closes_dt
 
-    db.commit()
-
-    # Re-evaluate all votes on proposal
-    all_votes = db.query(Vote).filter(Vote.proposal_id == proposal.proposal_id).all()
-    yes_votes = [v for v in all_votes if v.value == "yes"]
-    no_votes = [v for v in all_votes if v.value == "no"]
-
-    unanimous_confirmed = False
-    is_mode_a = (trip.mode or "").strip().lower() in ["mode a", "mode_a", "admin"]
-
-    # 1. Fast-path Unanimous YES: all trip members voted YES
-    if len(yes_votes) >= total_members_count and len(no_votes) == 0:
-        unanimous_confirmed = True
-        proposal.status = "accepted"
-        consensus.slot_status = "confirmed"
-        item.title = proposal.title
-        if proposal.cost_delta is not None and proposal.cost_delta != Decimal("0.0"):
-            item.cost = (item.cost or Decimal("0.0")) + proposal.cost_delta
-        item.status = "confirmed"
-
-    # 2. If NO vote exists and Mode NA: start 10-minute timer if not started
-    elif len(no_votes) > 0 and not is_mode_a:
-        if consensus.first_no_at is None:
-            consensus.first_no_at = now
-            proposal.closes_at = now + timedelta(minutes=10)
-        consensus.slot_status = "in_consensus"
-
-    consensus.updated_at = now
-    proposal.updated_at = now
-    db.commit()
-
-    # Broadcast voteCast and status changed
-    last_vote = votes_in[-1]
+    # Broadcast canonical camelCase event strictly after service commit succeeds
     await ws_manager.broadcast_event(
         trip.trip_id,
         "voteCast",
         {
             "itmId": item.item_id,
-            "prpId": proposal.proposal_id,
+            "prpId": req.prp_id,
             "usrId": current_user.user_id,
-            "value": last_vote.value.lower(),
-            "comment": last_vote.comment,
-            "totalVotes": len(all_votes),
-            "yesCount": len(yes_votes),
-            "noCount": len(no_votes),
+            "value": vote_result.get("value", req.value),
+            "comment": vote_result.get("comment"),
+            "totalVotes": total_votes,
+            "yesCount": yes_count,
+            "noCount": no_count,
             "unanimousConfirmed": unanimous_confirmed,
-            "slotStatus": (consensus.slot_status or "IN_CONSENSUS").upper(),
+            "slotStatus": slot_status_upper,
+            "retractedPriorYes": bool(vote_result.get("retracted_prior_yes", False)),
+            "retractedCompetingYes": bool(vote_result.get("retracted_competing_yes", False)),
         },
     )
 
@@ -414,35 +342,60 @@ async def cast_vote(
             {
                 "itmId": item.item_id,
                 "slotStatus": "CONFIRMED",
-                "acceptedProposalId": proposal.proposal_id,
-                "title": item.title,
+                "acceptedProposalId": req.prp_id,
+                "title": getattr(item, "title", None) or getattr(proposal, "title", None),
             },
         )
 
     return {
         "status": "success",
-        "proposal_id": proposal.proposal_id,
+        "vote_id": vote_result.get("vote_id"),
+        "proposal_id": req.prp_id,
+        "user_id": vote_result.get("user_id", current_user.user_id),
+        "value": vote_result.get("value", req.value),
+        "comment": vote_result.get("comment"),
+        "retracted_prior_yes": bool(vote_result.get("retracted_prior_yes", False)),
+        "retracted_competing_yes": bool(vote_result.get("retracted_competing_yes", False)),
         "unanimous_fast_path": unanimous_confirmed,
-        "yes_count": len(yes_votes),
-        "no_count": len(no_votes),
-        "total_members": total_members_count,
-        "slot_status": consensus.slot_status,
-        "closes_at": proposal.closes_at.isoformat() if proposal.closes_at else None,
+        "yes_count": yes_count,
+        "no_count": no_count,
+        "slot_status": slot_status_raw,
+        "closes_at": closes_at_iso,
+        "closesAt": closes_at_iso,
     }
 
 
 @router.post("/votes/batch")
 async def cast_votes_batch(
     req: BatchVoteRequest,
+    request: Request,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    voting_service: Any = Depends(get_voting_service),
 ):
     """Batch voting for the authenticated caller's own votes."""
     for v in req.votes:
         if v.user_id != current_user.user_id:
             raise HTTPException(status_code=403, detail="Cannot cast batch votes on behalf of another user")
-    votes_list = [CastVoteRequest(prp_id=req.prp_id, user_id=current_user.user_id, value=v.value, comment=v.comment) for v in req.votes]
-    return await cast_vote(votes_list, current_user=current_user, db=db)
+    if not req.votes:
+        raise HTTPException(status_code=400, detail="Empty vote list")
+
+    validated_votes: List[VoteCreate] = []
+    for v in req.votes:
+        try:
+            validated_votes.append(VoteCreate(prpId=req.prp_id, value=v.value, comment=v.comment))
+        except ValidationError as exc:
+            return pydantic_validation_error_to_problem_response(request, exc, default_status=400)
+
+    last_res: Dict[str, Any] = {}
+    for v_req in validated_votes:
+        last_res = await cast_vote(
+            v_req,
+            current_user=current_user,
+            db=db,
+            voting_service=voting_service,
+        )
+    return last_res
 
 
 # --- Mode A Admin Controls ---
@@ -752,10 +705,11 @@ async def check_timer(
     req: CheckTimerRequest,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    consensus_service: Any = Depends(get_consensus_service),
 ):
     """
-    Evaluates the 10-minute voting window for a proposal (Mode NA).
-    If window expired with 0 NO votes -> auto-confirms.
+    Delegate Mode NA / Mode A slot timer evaluation to ConsensusDomainService.
+    Broadcasts slotStatusChanged strictly after successful service execution.
     """
     proposal = db.query(Proposal).filter(Proposal.proposal_id == req.prp_id).first()
     if not proposal:
@@ -764,39 +718,80 @@ async def check_timer(
     _verify_member(db, trip.trip_id, current_user.user_id)
     consensus = db.query(SlotConsensus).filter(SlotConsensus.item_id == item.item_id).first()
 
-    now = datetime.now(timezone.utc)
-    votes = db.query(Vote).filter(Vote.proposal_id == proposal.proposal_id).all()
-    no_votes = [v for v in votes if v.value == "no"]
+    result = consensus_service.check_and_advance_slot_timer(
+        db=db,
+        item_id=item.item_id,
+        caller_user_id=current_user.user_id,
+    )
 
-    expired = _is_deadline_expired(proposal.closes_at, now)
+    outcome_status = result.get("status", "WINDOW_ACTIVE")
+    auto_confirmed = outcome_status == "AUTO_CONFIRMED"
+    expired = outcome_status in (
+        "AUTO_CONFIRMED",
+        "WINDOW_CLOSED_ADVISORY",
+        "NO_OPEN_PROPOSAL",
+        "RECONCILIATION_REQUIRED",
+        "ROUND_CAP_BRANCHED",
+    )
 
-    auto_confirmed = False
-    if expired and len(no_votes) == 0 and proposal.status == "open":
-        auto_confirmed = True
-        proposal.status = "accepted"
-        item.title = proposal.title
-        item.status = "confirmed"
-        if consensus:
-            consensus.slot_status = "confirmed"
-            consensus.updated_at = datetime.now(timezone.utc)
-        db.commit()
+    raw_closes = result.get("closes_at")
+    if raw_closes is None:
+        raw_closes = getattr(consensus, "closes_at", None) or getattr(proposal, "closes_at", None)
+    closes_at_iso = raw_closes.isoformat() if isinstance(raw_closes, datetime) else raw_closes
 
+    if auto_confirmed:
+        slot_status_out = "confirmed"
         await ws_manager.broadcast_event(
             trip.trip_id,
             "slotStatusChanged",
             {
                 "itmId": item.item_id,
                 "slotStatus": "CONFIRMED",
-                "title": item.title,
+                "acceptedProposalId": result.get("proposal_id"),
+                "itineraryVersion": result.get("itinerary_version"),
                 "reason": "10-minute timer expired with zero NO votes",
             },
         )
+    elif outcome_status == "ROUND_CAP_BRANCHED":
+        slot_status_out = "branched"
+        await ws_manager.broadcast_event(
+            trip.trip_id,
+            "slotStatusChanged",
+            {
+                "itmId": item.item_id,
+                "slotStatus": "BRANCHED",
+                "itineraryVersion": result.get("itinerary_version"),
+                "reason": "Round cap reached with unresolved NO votes",
+            },
+        )
+    elif outcome_status == "RECONCILIATION_REQUIRED":
+        slot_status_out = "in_consensus"
+        await ws_manager.broadcast_event(
+            trip.trip_id,
+            "slotStatusChanged",
+            {
+                "itmId": item.item_id,
+                "slotStatus": "IN_CONSENSUS",
+                "currentRound": result.get("current_round"),
+                "reason": "Voting window expired with NO votes; reconciliation required",
+            },
+        )
+    elif outcome_status in ("CONFIRMED", "BRANCHED"):
+        slot_status_out = outcome_status.lower()
+    else:
+        slot_status_out = result.get("slot_status") or (
+            consensus.slot_status if consensus else "draft"
+        )
 
     return {
-        "proposal_id": proposal.proposal_id,
-        "closes_at": proposal.closes_at.isoformat() if proposal.closes_at else None,
+        "proposal_id": req.prp_id,
+        "item_id": item.item_id,
+        "status": outcome_status,
+        "closes_at": closes_at_iso,
+        "closesAt": closes_at_iso,
         "expired": expired,
         "auto_confirmed": auto_confirmed,
-        "no_votes_count": len(no_votes),
-        "slot_status": consensus.slot_status if consensus else "draft"
+        "slot_status": slot_status_out,
+        "current_round": result.get("current_round"),
+        "itinerary_version": result.get("itinerary_version"),
     }

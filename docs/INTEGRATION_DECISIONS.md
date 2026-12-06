@@ -201,3 +201,64 @@
 - **Panchami-Owned Files Affected:** `backend/app/websocket_manager.py`, `backend/tests/test_websocket_phase2.py`.
 - **Integration Consequences:** `origin/niki-ui` WebSocket connections will receive `4401` until Nikitha appends `?token=${token}` in Phase 6.
 - **Remaining Dependencies / Risks:** Live Clerk RS256 JWKS verification remains pending runtime verification with real Clerk credentials.
+
+---
+
+## 13. Phase 3 Integration Decision Register
+
+### `IDR-006` — Class-Based Domain Service DI Providers (`dependencies.py`)
+- **Date:** 2026-12-07
+- **Status:** Implemented
+- **Problem & Evidence:** `origin/sharvani-backend` (`3b869f2`) exposes class-based services (`TripDomainService`, `ProposalDomainService`, `VotingDomainService`, `ConsensusDomainService`, `PhotoPersistenceService`, `SecurityService` in `backend/app/services/security_service.py`), whereas `dependencies.py` previously imported modules and looked up `backend.app.services.security`.
+- **Chosen Approach:** Added `_load_domain_service_instance(module_name, class_name, service_label)` in `backend/app/dependencies.py`, updated `get_consensus_service`, `get_voting_service`, `get_trip_service`, and `get_security_service` (`security_service.SecurityService`), and added `get_proposal_service` and `get_photo_service`.
+- **Alternatives Considered:** Importing `backend.app.services.*` at module top level (breaks Level 1 isolation when Sharvani's services are not yet merged onto `panch-api`).
+- **Reason:** Preserves Level 1 zero-dependency testability (deliberate `503` when absent, `dependency_overrides` with fakes) while matching Sharvani's exact class constructors when integrated.
+- **Panchami-Owned Files Affected:** `backend/app/dependencies.py`, `backend/tests/test_routers_phase1c.py`, `docs/INTEGRATION_DECISIONS.md` (§4 revised security path note: `backend/app/services/security_service.py`).
+- **Remaining Dependencies / Risks:** None on `panch-api`. Sharvani's and Nikitha's branches remain read-only references during independent implementation, with no early merge or copying of entire teammate-owned files; Panchami's implementation continues independently on `panch-api`. Full runtime integration and combined application testing happen ONLY at the agreed FINAL integration checkpoint, where Sharvani's actual `backend/app/services/` implementations and required migrations must be assembled before combined runtime testing.
+
+### `IDR-007` — Domain Exception to RFC 7807 Mapping Without Eager Service Imports (`errors.py`)
+- **Date:** 2026-12-07
+- **Status:** Implemented
+- **Problem & Evidence:** Sharvani's `contracts.py` defines `DomainError` subclasses (`EntityNotFoundError`, `UnauthorizedDomainActionError`, `MandatoryCommentMissingError`, `MalformedPayloadError`, `VersionConflictError`, `InvalidStateTransitionError`, `IneligibleCandidateError`, `ProposalScopeMismatchError`, `ConcurrentReconciliationError`, `StaleSnapshotError`, `LeaseExpiredError`, `EarlyBranchingUnavailableError`), which are not yet present on `panch-api`.
+- **Chosen Approach:** Added `domain_error_to_problem_response` in `backend/app/errors.py` and wired it into `RFC7807ValidationRoute`, matching exception class names across MRO (`404`, `403`, `400`, `409`) without eagerly importing `backend.app.services.contracts`.
+- **Alternatives Considered:** Catching `DomainError` in every endpoint with hardcoded imports (couples transport to unmerged files).
+- **Reason:** Ensures every domain error produces compliant RFC 7807 `application/problem+json` responses while keeping `panch-api` self-contained.
+- **Panchami-Owned Files Affected:** `backend/app/errors.py`, `backend/tests/fakes.py`, `backend/tests/test_phase3_consensus_countdown.py`.
+
+### `IDR-008` — Proposal, Voting (`AC-VOT-02`), and Mode NA Timer Routing (`consensus.py`)
+- **Date:** 2026-12-07
+- **Status:** Implemented
+- **Problem & Evidence:** `consensus.py` previously contained inline SQLAlchemy writes for `/api/proposals`, `/api/votes`, and `/api/proposals/check-timer`, and `ConsensusDomainService.check_and_advance_slot_timer` takes `item_id` (slot ID) while `CheckTimerRequest` accepts `prpId`, reading `SlotConsensus.closes_at` added in Sharvani's Alembic migration `e9c8b7a6f5e4_add_consensus_lease_and_timing.py`.
+- **Chosen Approach:** Wired `POST /api/proposals` (`ProposalCreate` -> `ProposalDomainService.create_slot_proposal`), `POST /api/votes` (`VoteCreate` -> `VotingDomainService.cast_vote` + `get_slot_votes_summary`, enforcing `AC-VOT-02` single active YES retraction), and `POST /api/proposals/check-timer` (`CheckTimerRequest` -> resolves `proposal.target_item_id` -> `ConsensusDomainService.check_and_advance_slot_timer`). All canonical camelCase WS broadcasts occur strictly after service calls succeed.
+- **Alternatives Considered:** Keeping inline DB mutations in `consensus.py` (would bypass Sharvani's transaction/rollback, `AC-VOT-02` retraction, and Mode NA round-cap logic).
+- **Reason:** Satisfies `docs/PANCHAMI.md` §13 Phase 3 and aligns with Sharvani's authoritative service contracts.
+- **Panchami-Owned Files Affected:** `backend/app/routers/consensus.py`, `backend/tests/fakes.py`, `backend/tests/test_phase3_consensus_countdown.py`.
+- **Remaining Dependencies / Risks:** Sharvani's and Nikitha's branches remain read-only references during independent implementation (no early merge or copying of entire teammate-owned files), while Panchami's implementation continues independently on `panch-api`. Full runtime integration and combined application testing against Sharvani's actual service implementations and Alembic migration `e9c8b7a6f5e4` (`SlotConsensus.closes_at`) happen ONLY at the agreed FINAL integration checkpoint, after assembling the actual services and required migrations.
+
+### `IDR-009` — Batch Vote Validation Error Handling (`consensus.py`, `errors.py`)
+- **Date:** 2026-12-07
+- **Status:** Implemented
+- **Problem & Evidence:** `cast_votes_batch` manually constructs `VoteCreate` inside the route handler; an invalid `value` or blank `no` comment raised `pydantic.ValidationError` (bypassing FastAPI's `RequestValidationError` handler) and could cause HTTP `500`.
+- **Chosen Approach:** Added `pydantic_validation_error_to_problem_response(request, exc, default_status=400)` in `backend/app/errors.py` and caught `ValidationError` in `cast_votes_batch` before delegating to `cast_vote`.
+- **Panchami-Owned Files Affected:** `backend/app/errors.py`, `backend/app/routers/consensus.py`, `backend/tests/test_phase3_consensus_countdown.py`.
+
+### `IDR-010` — Voting Membership (`active`, Non-Viewer) vs. Read/WS Membership (`IDR-001`)
+- **Date:** 2026-12-07
+- **Status:** Implemented
+- **Problem & Evidence:** `verify_trip_member` (`IDR-001`) accepts `ACTIVE_MEMBER_STATUSES = ("active", "accepted")` and `trip.owner_user_id` for HTTP read/WS access, whereas Sharvani's `VotingDomainService.cast_vote` strictly requires `TripMember.status == "active"` and `TripMember.role != "viewer"`.
+- **Chosen Approach:** Kept `verify_trip_member` as the transport pre-check while never bypassing `VotingDomainService`'s stricter `active` + non-`viewer` enforcement (`UnauthorizedDomainActionError` -> RFC 7807 `403`), and documented this distinction on `cast_vote`.
+- **Panchami-Owned Files Affected:** `backend/app/routers/consensus.py`, `backend/tests/fakes.py`, `backend/tests/test_phase3_consensus_countdown.py`.
+
+### `IDR-011` — Actual Voting Retraction Flags & Closed Window Contract (`AC-VOT-02`)
+- **Date:** 2026-12-07
+- **Status:** Implemented
+- **Problem & Evidence:** `origin/sharvani-backend:voting_service.py` sets both `retracted_prior_yes` and `retracted_competing_yes` to `True` only when a prior `yes` on a *competing* proposal in the same slot/cycle is deleted (same-proposal re-voting updates in place with both flags `False`), and raises `InvalidStateTransitionError` (`ERR_WINDOW_CLOSED` -> `409` RFC 7807) when `now >= slot_con.closes_at`.
+- **Chosen Approach:** Aligned `FakeVotingService` to match these exact flags, viewer/active-member guards, and `closed_slots` error behavior. Noted explicitly that fakes do not model DB row locks (`SELECT ... FOR UPDATE`), `itinerary.is_active`, or `consensus_cycle` checks.
+- **Panchami-Owned Files Affected:** `backend/tests/fakes.py`, `backend/tests/test_phase3_consensus_countdown.py`.
+
+### `IDR-012` — Timer Response Contract Alignment (`ConsensusDomainService.check_and_advance_slot_timer`)
+- **Date:** 2026-12-07
+- **Status:** Implemented
+- **Problem & Evidence:** `origin/sharvani-backend:consensus_service.py` returns `WINDOW_ACTIVE`, `WINDOW_CLOSED_ADVISORY`, `AUTO_CONFIRMED`, `RECONCILIATION_REQUIRED`, `ROUND_CAP_BRANCHED`, `NO_OPEN_PROPOSAL`, and terminal `CONFIRMED` / `BRANCHED`, and does **not** return `remaining_seconds`.
+- **Chosen Approach:** Removed `remaining_seconds` from `consensus.py`'s `check_timer` response and `FakeConsensusService`, handled terminal `CONFIRMED`/`BRANCHED` idempotently without duplicate WebSocket broadcasts, and kept broadcasts strictly post-service-commit.
+- **Panchami-Owned Files Affected:** `backend/app/routers/consensus.py`, `backend/tests/fakes.py`, `backend/tests/test_phase3_consensus_countdown.py`.

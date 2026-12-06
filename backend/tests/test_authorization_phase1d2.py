@@ -87,9 +87,16 @@ def test_batch_vote_rejects_spoofed_user_and_non_member_and_allows_self(mock_use
         }
     )
 
+    from backend.app.dependencies import get_voting_service
+    from backend.tests.fakes import FakeVotingService
+
+    fake_voting_svc = FakeVotingService()
+    fake_voting_svc.proposal_slots["prp_1"] = "itm_1"
+
     app = FastAPI()
     app.include_router(consensus.router)
     app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_voting_service] = lambda: fake_voting_svc
     try:
         client = TestClient(app)
 
@@ -224,9 +231,20 @@ def test_consensus_endpoints_require_trip_membership(mock_user, monkeypatch):
         }
     )
 
+    from backend.app.dependencies import get_consensus_service
+    from backend.tests.fakes import FakeConsensusService
+
+    fake_consensus_svc = FakeConsensusService()
+    fake_consensus_svc.timer_responses["itm_1"] = {
+        "status": "AUTO_CONFIRMED",
+        "proposal_id": "prp_1",
+        "itinerary_version": 2,
+    }
+
     app = FastAPI()
     app.include_router(consensus.router)
     app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_consensus_service] = lambda: fake_consensus_svc
     try:
         client = TestClient(app)
 

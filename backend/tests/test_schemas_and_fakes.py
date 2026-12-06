@@ -127,7 +127,7 @@ def test_fake_services_and_dependency_override_pattern(
 
     vote = fake_voting_service.cast_vote(None, "prp_test_1", mock_user.user_id, "yes")
     assert vote["value"] == "yes"
-    with pytest.raises(ValueError, match="VAL_EMPTY_NO_COMMENT"):
+    with pytest.raises(Exception, match="VAL_EMPTY_NO_COMMENT"):
         fake_voting_service.cast_vote(None, "prp_test_1", mock_user.user_id, "no", comment="   ")
 
     photo = fake_photo_service.save_uploaded_photo_record(

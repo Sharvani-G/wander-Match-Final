@@ -327,14 +327,43 @@ def test_consensus_router_emits_camelcase_events_only_after_commit(monkeypatch):
 
     monkeypatch.setattr(consensus.ws_manager, "broadcast_to_trip", _capture_send)
 
+    from backend.app.dependencies import get_proposal_service, get_voting_service
+    from backend.tests.fakes import FakeProposalService, FakeVotingService
+
+    class _CommitTrackingProposalService(FakeProposalService):
+        def create_slot_proposal(self, db, **kwargs):
+            res = super().create_slot_proposal(db, **kwargs)
+            db.commit()
+            return res
+
+    class _CommitTrackingVotingService(FakeVotingService):
+        def cast_vote(self, db, **kwargs):
+            res = super().cast_vote(db, **kwargs)
+            db.commit()
+            return res
+
+    fake_proposal_svc = _CommitTrackingProposalService()
+    fake_voting_svc = _CommitTrackingVotingService()
+    fake_voting_svc.proposal_slots["prp_a1"] = "itm_a1"
+
     app = FastAPI()
     app.include_router(consensus.router)
     app.dependency_overrides[get_db] = lambda: db
     app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(user_id="usr_owner")
+    app.dependency_overrides[get_proposal_service] = lambda: fake_proposal_svc
+    app.dependency_overrides[get_voting_service] = lambda: fake_voting_svc
     try:
         client = TestClient(app)
 
-        p_res = client.post("/api/proposals", json={"itm_id": "itm_a1", "title": "Sunset Walk"})
+        p_res = client.post(
+            "/api/proposals",
+            json={
+                "itmId": "itm_a1",
+                "title": "Sunset Walk",
+                "rationale": "Evening walk along the riverfront",
+                "entityType": "poi",
+            },
+        )
         assert p_res.status_code == 200
         assert call_order[-2:] == ["commit", "ws:proposalCreated"]
         prop_evt = events[-1][1]
@@ -343,7 +372,7 @@ def test_consensus_router_emits_camelcase_events_only_after_commit(monkeypatch):
         assert prop_evt["proposal"]["itnId"] == "itm_a1"
         assert prop_evt["proposal"]["costDelta"] == "0.00"
 
-        v_res = client.post("/api/votes", json={"prp_id": "prp_a1", "value": "no", "comment": "Too early"})
+        v_res = client.post("/api/votes", json={"prpId": "prp_a1", "value": "no", "comment": "Too early"})
         assert v_res.status_code == 200
         vote_evt = events[-1][1]
         assert vote_evt["type"] == "voteCast"

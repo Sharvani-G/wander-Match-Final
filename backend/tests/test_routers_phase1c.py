@@ -11,6 +11,8 @@ from fastapi.testclient import TestClient
 from backend.app.database import get_db
 from backend.app.dependencies import (
     get_consensus_service,
+    get_photo_service,
+    get_proposal_service,
     get_security_service,
     get_trip_service,
     get_voting_service,
@@ -73,9 +75,11 @@ def test_problem_detail_response_sets_status_and_media_type():
     ("provider", "expected_name"),
     [
         (get_consensus_service, "consensus_service"),
+        (get_proposal_service, "proposal_service"),
         (get_voting_service, "voting_service"),
         (get_trip_service, "trip_service"),
-        (get_security_service, "security"),
+        (get_photo_service, "photo_service"),
+        (get_security_service, "security_service"),
     ],
 )
 def test_missing_domain_service_raises_deliberate_503(provider, expected_name):
@@ -145,11 +149,12 @@ def test_is_deadline_expired_handles_none_and_timezones():
     assert _is_deadline_expired(datetime(2026, 12, 6, 12, 1, tzinfo=timezone.utc), now) is False
 
 
-def test_check_timer_rejects_advance_minutes_and_invalid_prp_id(mock_user):
+def test_check_timer_rejects_advance_minutes_and_invalid_prp_id(mock_user, fake_consensus_service):
     app = FastAPI()
     app.include_router(consensus.router)
     app.dependency_overrides[get_db] = lambda: _FakeTimerDB()
     app.dependency_overrides[get_current_user] = lambda: mock_user
+    app.dependency_overrides[get_consensus_service] = lambda: fake_consensus_service
     try:
         client = TestClient(app)
         assert client.post("/api/proposals/check-timer", json={"prpId": "prp_1", "advance_minutes": 10}).status_code == 422
@@ -161,7 +166,7 @@ def test_check_timer_rejects_advance_minutes_and_invalid_prp_id(mock_user):
         app.dependency_overrides.clear()
 
 
-def test_check_timer_closes_at_none_does_not_crash(mock_user):
+def test_check_timer_closes_at_none_does_not_crash(mock_user, fake_consensus_service):
     proposal = SimpleNamespace(
         proposal_id="prp_none_1",
         target_item_id="itm_1",
@@ -172,12 +177,17 @@ def test_check_timer_closes_at_none_does_not_crash(mock_user):
     item = SimpleNamespace(item_id="itm_1", itinerary_id="itn_1", title="Old", status="in_consensus")
     itinerary = SimpleNamespace(itinerary_id="itn_1", trip_id="trp_1")
     trip = SimpleNamespace(trip_id="trp_1", owner_user_id=mock_user.user_id)
-    cns = SimpleNamespace(item_id="itm_1", slot_status="in_consensus", updated_at=None)
+    cns = SimpleNamespace(item_id="itm_1", slot_status="in_consensus", closes_at=None, updated_at=None)
+    fake_consensus_service.timer_responses["itm_1"] = {
+        "status": "TERMINAL_OR_NO_ACTIVE_WINDOW",
+        "slot_status": "in_consensus",
+    }
 
     app = FastAPI()
     app.include_router(consensus.router)
     app.dependency_overrides[get_db] = lambda: _FakeTimerDB(proposal, item, itinerary, trip, cns, votes=[])
     app.dependency_overrides[get_current_user] = lambda: mock_user
+    app.dependency_overrides[get_consensus_service] = lambda: fake_consensus_service
     try:
         client = TestClient(app)
         res = client.post("/api/proposals/check-timer", json={"prpId": "prp_none_1"})
@@ -191,7 +201,7 @@ def test_check_timer_closes_at_none_does_not_crash(mock_user):
         app.dependency_overrides.clear()
 
 
-def test_check_timer_expired_valid_timestamp_auto_confirms(monkeypatch, mock_user):
+def test_check_timer_expired_valid_timestamp_auto_confirms(monkeypatch, mock_user, fake_consensus_service):
     past = datetime.now(timezone.utc) - timedelta(minutes=2)
     proposal = SimpleNamespace(
         proposal_id="prp_exp_1",
@@ -203,7 +213,12 @@ def test_check_timer_expired_valid_timestamp_auto_confirms(monkeypatch, mock_use
     item = SimpleNamespace(item_id="itm_1", itinerary_id="itn_1", title="Old", status="in_consensus")
     itinerary = SimpleNamespace(itinerary_id="itn_1", trip_id="trp_1")
     trip = SimpleNamespace(trip_id="trp_1", owner_user_id=mock_user.user_id)
-    cns = SimpleNamespace(item_id="itm_1", slot_status="in_consensus", updated_at=None)
+    cns = SimpleNamespace(item_id="itm_1", slot_status="in_consensus", closes_at=past, updated_at=None)
+    fake_consensus_service.timer_responses["itm_1"] = {
+        "status": "AUTO_CONFIRMED",
+        "proposal_id": "prp_exp_1",
+        "itinerary_version": 2,
+    }
 
     async def _noop_broadcast(*_args, **_kwargs):
         return None
@@ -214,6 +229,7 @@ def test_check_timer_expired_valid_timestamp_auto_confirms(monkeypatch, mock_use
     app.include_router(consensus.router)
     app.dependency_overrides[get_db] = lambda: _FakeTimerDB(proposal, item, itinerary, trip, cns, votes=[])
     app.dependency_overrides[get_current_user] = lambda: mock_user
+    app.dependency_overrides[get_consensus_service] = lambda: fake_consensus_service
     try:
         client = TestClient(app)
         res = client.post("/api/proposals/check-timer", json={"prpId": "prp_exp_1"})
@@ -320,11 +336,12 @@ def test_rfc7807_validation_route_preserves_valid_and_formats_invalid():
     assert "detail" in plain_bad.json()
 
 
-def test_check_timer_validation_error_returns_rfc7807_problem_json(mock_user):
+def test_check_timer_validation_error_returns_rfc7807_problem_json(mock_user, fake_consensus_service):
     app = FastAPI()
     app.include_router(consensus.router)
     app.dependency_overrides[get_db] = lambda: _FakeTimerDB()
     app.dependency_overrides[get_current_user] = lambda: mock_user
+    app.dependency_overrides[get_consensus_service] = lambda: fake_consensus_service
     try:
         client = TestClient(app)
         res = client.post("/api/proposals/check-timer", json={"prpId": "prp_1", "advance_minutes": 5})

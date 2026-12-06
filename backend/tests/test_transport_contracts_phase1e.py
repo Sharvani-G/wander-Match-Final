@@ -181,30 +181,56 @@ def test_consensus_router_proposal_vote_and_reconcile_boundaries(mock_user, monk
         }
     )
 
+    from backend.app.dependencies import get_proposal_service, get_voting_service
+    from backend.tests.fakes import FakeProposalService, FakeVotingService
+
+    fake_proposal_svc = FakeProposalService()
+    fake_voting_svc = FakeVotingService()
+    fake_voting_svc.proposal_slots["prp_1"] = "itm_1"
+
     app = FastAPI()
     app.include_router(consensus.router)
     app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_proposal_service] = lambda: fake_proposal_svc
+    app.dependency_overrides[get_voting_service] = lambda: fake_voting_svc
     try:
         client = TestClient(app)
 
         # Non-member rejected with 403 across proposals, votes, reconcile
         app.dependency_overrides[get_current_user] = _outsider
-        assert client.post("/api/proposals", json={"itm_id": "itm_1", "title": "New Hike"}).status_code == 403
-        assert client.post("/api/votes", json={"prp_id": "prp_1", "value": "yes"}).status_code == 403
+        assert (
+            client.post(
+                "/api/proposals",
+                json={
+                    "itmId": "itm_1",
+                    "title": "New Hike",
+                    "rationale": "Scenic mountain trail for the morning slot",
+                    "entityType": "poi",
+                },
+            ).status_code
+            == 403
+        )
+        assert client.post("/api/votes", json={"prpId": "prp_1", "value": "yes"}).status_code == 403
         assert client.post("/api/consensus/reconcile", json={"prp_id": "prp_1"}).status_code == 403
 
         # Authorized caller identity overrides spoofed body IDs
         app.dependency_overrides[get_current_user] = lambda: mock_user
         p_res = client.post(
             "/api/proposals",
-            json={"itm_id": "itm_1", "proposed_by_user_id": "usr_spoofed", "title": "Sunrise Hike"},
+            json={
+                "itmId": "itm_1",
+                "proposed_by_user_id": "usr_spoofed",
+                "title": "Sunrise Hike",
+                "rationale": "Scenic mountain trail for the morning slot",
+                "entityType": "poi",
+            },
         )
         assert p_res.status_code == 200
         assert p_res.json()["proposal"]["proposed_by_user_id"] == mock_user.user_id
 
         v_res = client.post(
             "/api/votes",
-            json={"prp_id": "prp_1", "user_id": "usr_spoofed", "value": "yes"},
+            json={"prpId": "prp_1", "user_id": "usr_spoofed", "value": "yes"},
         )
         assert v_res.status_code == 200
         assert v_res.json()["status"] == "success"

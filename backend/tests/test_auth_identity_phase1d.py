@@ -181,27 +181,41 @@ def test_consensus_proposal_and_vote_ignore_spoofed_actor_ids(mock_user, monkeyp
         }
     )
 
+    from backend.app.dependencies import get_proposal_service, get_voting_service
+    from backend.tests.fakes import FakeProposalService, FakeVotingService
+
+    fake_proposal_svc = FakeProposalService()
+    fake_voting_svc = FakeVotingService()
+    fake_voting_svc.proposal_slots["prp_1"] = "itm_1"
+
     app = FastAPI()
     app.include_router(consensus.router)
     app.dependency_overrides[get_current_user] = lambda: mock_user
     app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_proposal_service] = lambda: fake_proposal_svc
+    app.dependency_overrides[get_voting_service] = lambda: fake_voting_svc
     try:
         client = TestClient(app)
         p_res = client.post(
             "/api/proposals",
-            json={"itm_id": "itm_1", "proposed_by_user_id": "usr_spoofed", "title": "Sunrise Hike"},
+            json={
+                "itmId": "itm_1",
+                "proposed_by_user_id": "usr_spoofed",
+                "title": "Sunrise Hike",
+                "rationale": "Scenic sunrise trail overlooking the valley",
+                "entityType": "poi",
+            },
         )
         assert p_res.status_code == 200
         assert p_res.json()["proposal"]["proposed_by_user_id"] == mock_user.user_id
+        assert fake_proposal_svc.calls[-1]["proposing_user_id"] == mock_user.user_id
 
         v_res = client.post(
             "/api/votes",
-            json={"prp_id": "prp_1", "user_id": "usr_spoofed", "value": "yes"},
+            json={"prpId": "prp_1", "user_id": "usr_spoofed", "value": "yes"},
         )
         assert v_res.status_code == 200
-        vote_objs = [o for o in db.added if isinstance(o, Vote)]
-        assert len(vote_objs) == 1
-        assert vote_objs[0].user_id == mock_user.user_id
+        assert fake_voting_svc.calls[-1]["user_id"] == mock_user.user_id
     finally:
         app.dependency_overrides.clear()
 
