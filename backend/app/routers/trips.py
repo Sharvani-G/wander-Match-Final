@@ -3,6 +3,8 @@ from decimal import Decimal
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from ..database import get_db
+from ..dependencies import verify_trip_member
+from ..errors import RFC7807ValidationRoute
 from ..models import User, Trip, TripMember, Itinerary, ItineraryItem, SlotConsensus, JoinRequest, TripInviteCode, TripChatMessage, Photo, City
 from ..schemas.trip import (
     CreateTripPhase1Input, AddItineraryItemsInput, TripUpdateInput, TripResponse,
@@ -11,7 +13,7 @@ from ..schemas.trip import (
 from ..services.clerk_auth import get_current_user
 from ..utils import generate_id, parse_time, money, generate_invite_code
 
-router = APIRouter()
+router = APIRouter(route_class=RFC7807ValidationRoute)
 
 @router.post("/api/trips", response_model=TripResponse)
 async def create_trip(
@@ -1035,9 +1037,7 @@ async def get_trip_photos(
     db: Session = Depends(get_db)
 ):
     """Retrieve gallery photos for a trip."""
-    trip = db.query(Trip).filter(Trip.trip_id == trip_id).first()
-    if not trip:
-        raise HTTPException(status_code=404, detail="Trip not found")
+    trip = verify_trip_member(db, trip_id, current_user.user_id)
 
     photos = db.query(Photo).filter(
         Photo.trip_id == trip_id
@@ -1065,9 +1065,7 @@ async def add_trip_photo(
     db: Session = Depends(get_db)
 ):
     """Add a photo to a trip gallery."""
-    trip = db.query(Trip).filter(Trip.trip_id == trip_id).first()
-    if not trip:
-        raise HTTPException(status_code=404, detail="Trip not found")
+    trip = verify_trip_member(db, trip_id, current_user.user_id)
 
     photo_id = generate_id("pho_")
     photo = Photo(

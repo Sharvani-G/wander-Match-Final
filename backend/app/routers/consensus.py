@@ -8,12 +8,16 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from ..database import get_db
+from ..dependencies import verify_trip_member
+from ..errors import RFC7807ValidationRoute
 from ..models.provided import Trip, TripMember, Itinerary, ItineraryItem, Proposal, Vote, User
 from ..models.additive import SlotConsensus, Branch, BranchMember, RevisionHistory
+from ..schemas.proposal import CheckTimerRequest
+from ..services.clerk_auth import get_current_user
 from ..websocket_manager import ws_manager
 
 
-router = APIRouter(prefix="/api", tags=["consensus & proposals"])
+router = APIRouter(prefix="/api", tags=["consensus & proposals"], route_class=RFC7807ValidationRoute)
 
 
 def generate_id(prefix: str) -> str:
@@ -24,7 +28,7 @@ def generate_id(prefix: str) -> str:
 
 class CreateProposalRequest(BaseModel):
     itm_id: str = Field(..., description="Target itinerary item ID")
-    proposed_by_user_id: str = Field(..., description="User ID proposing the change")
+    proposed_by_user_id: Optional[str] = Field(default=None, description="Deprecated caller ID (derived from auth)")
     title: str = Field(..., min_length=1)
     rationale: Optional[str] = Field(default="")
     cost_delta: Optional[float] = Field(default=0.0)
@@ -33,7 +37,7 @@ class CreateProposalRequest(BaseModel):
 
 class CastVoteRequest(BaseModel):
     prp_id: str = Field(..., description="Proposal ID")
-    user_id: str = Field(..., description="User casting vote")
+    user_id: Optional[str] = Field(default=None, description="Deprecated caller ID (derived from auth)")
     value: str = Field(..., description="'yes' or 'no'")
     comment: Optional[str] = Field(default=None)
 
@@ -52,29 +56,29 @@ class BatchVoteRequest(BaseModel):
 
 class ModeAInvokeRequest(BaseModel):
     itm_id: str
-    user_id: str
+    user_id: Optional[str] = None
 
 
 class ModeAAcceptRequest(BaseModel):
     itm_id: str
-    user_id: str
+    user_id: Optional[str] = None
     proposal_id: Optional[str] = None
 
 
 class ModeAForceBranchRequest(BaseModel):
     itm_id: str
-    user_id: str
+    user_id: Optional[str] = None
 
 
 class ModeAExtendRequest(BaseModel):
     itm_id: str
-    user_id: str
+    user_id: Optional[str] = None
     extend_minutes: Optional[int] = 10
 
 
 class ModeADirectConfirmRequest(BaseModel):
     itm_id: str
-    user_id: str
+    user_id: Optional[str] = None
     proposal_id: str
 
 
@@ -83,12 +87,14 @@ class ReconcileRequest(BaseModel):
     user_id: Optional[str] = None
 
 
-class CheckTimerRequest(BaseModel):
-    prp_id: str
-    advance_minutes: Optional[float] = 0.0
-
-
 # --- Helpers ---
+
+def _is_deadline_expired(closes_at: Optional[datetime], now: datetime) -> bool:
+    """Safely evaluate whether a nullable UTC deadline has elapsed."""
+    if closes_at is None:
+        return False
+    closes_utc = closes_at.replace(tzinfo=timezone.utc) if closes_at.tzinfo is None else closes_at
+    return now >= closes_utc
 
 def _get_item_and_trip(db: Session, item_id: str):
     item = db.query(ItineraryItem).filter(ItineraryItem.item_id == item_id).first()
@@ -104,18 +110,7 @@ def _get_item_and_trip(db: Session, item_id: str):
 
 
 def _verify_member(db: Session, trip_id: str, user_id: str):
-    trip = db.query(Trip).filter(Trip.trip_id == trip_id).first()
-    if not trip:
-        raise HTTPException(status_code=404, detail="Trip not found")
-    if trip.owner_user_id == user_id:
-        return True
-    member = db.query(TripMember).filter(
-        TripMember.trip_id == trip_id,
-        TripMember.user_id == user_id,
-        TripMember.status == 'accepted'
-    ).first()
-    if not member:
-        raise HTTPException(status_code=403, detail=f"User '{user_id}' is not an authorized member of trip '{trip_id}'")
+    verify_trip_member(db, trip_id, user_id)
     return True
 
 
@@ -127,16 +122,21 @@ def _verify_owner(trip: Trip, user_id: str):
 # --- Endpoints ---
 
 @router.post("/proposals")
-async def create_proposal(req: CreateProposalRequest, db: Session = Depends(get_db)):
+async def create_proposal(
+    req: CreateProposalRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     """Submits an initial activity proposal for a slot. closes_at starts as NULL in Mode A or Mode NA until NO."""
+    actor_id = current_user.user_id
     item, itinerary, trip = _get_item_and_trip(db, req.itm_id)
-    _verify_member(db, trip.trip_id, req.proposed_by_user_id)
+    _verify_member(db, trip.trip_id, actor_id)
 
     prp_id = generate_id("prp")
     proposal = Proposal(
         proposal_id=prp_id,
         itinerary_id=itinerary.itinerary_id,
-        proposed_by_user_id=req.proposed_by_user_id,
+        proposed_by_user_id=actor_id,
         action="replace",
         target_item_id=req.itm_id,
         title=req.title,
@@ -202,9 +202,14 @@ async def create_proposal(req: CreateProposalRequest, db: Session = Depends(get_
 
 
 @router.get("/slots/{itm_id}/active-proposal")
-def get_active_proposal_for_slot(itm_id: str, db: Session = Depends(get_db)):
+def get_active_proposal_for_slot(
+    itm_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     """Returns the current active proposal open for voting on an itinerary slot."""
     item, itinerary, trip = _get_item_and_trip(db, itm_id)
+    _verify_member(db, trip.trip_id, current_user.user_id)
     consensus = db.query(SlotConsensus).filter(SlotConsensus.item_id == itm_id).first()
     
     active_proposal = db.query(Proposal).filter(
@@ -237,9 +242,14 @@ def get_active_proposal_for_slot(itm_id: str, db: Session = Depends(get_db)):
 
 
 @router.get("/slots/{itm_id}/history")
-def get_slot_history(itm_id: str, db: Session = Depends(get_db)):
+def get_slot_history(
+    itm_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     """Returns full chronological proposal and voting history for an itinerary slot."""
     item, itinerary, trip = _get_item_and_trip(db, itm_id)
+    _verify_member(db, trip.trip_id, current_user.user_id)
     consensus = db.query(SlotConsensus).filter(SlotConsensus.item_id == itm_id).first()
     proposals = db.query(Proposal).filter(Proposal.target_item_id == itm_id).order_by(Proposal.created_at.asc()).all()
 
@@ -272,7 +282,11 @@ def get_slot_history(itm_id: str, db: Session = Depends(get_db)):
 
 
 @router.post("/votes")
-async def cast_vote(req: Union[CastVoteRequest, List[CastVoteRequest]], db: Session = Depends(get_db)):
+async def cast_vote(
+    req: Union[CastVoteRequest, List[CastVoteRequest]],
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     """
     Casts one or more votes on a proposal.
     - Pass single vote or list.
@@ -280,6 +294,7 @@ async def cast_vote(req: Union[CastVoteRequest, List[CastVoteRequest]], db: Sess
     - In Mode NA: First NO starts 10-minute timer.
     - In Mode A: NO votes do NOT start a timer; admin retains final say.
     """
+    is_batch_list = isinstance(req, list)
     votes_in = [req] if isinstance(req, CastVoteRequest) else req
     if not votes_in:
         raise HTTPException(status_code=400, detail="Empty vote list")
@@ -313,11 +328,14 @@ async def cast_vote(req: Union[CastVoteRequest, List[CastVoteRequest]], db: Sess
 
     now = datetime.now(timezone.utc)
     for v_in in votes_in:
-        _verify_member(db, trip.trip_id, v_in.user_id)
+        if is_batch_list and v_in.user_id and v_in.user_id != current_user.user_id:
+            raise HTTPException(status_code=403, detail="Cannot cast votes on behalf of another user")
+        voter_id = current_user.user_id
+        _verify_member(db, trip.trip_id, voter_id)
         # Check single active vote (retraction / update)
         existing_vote = db.query(Vote).filter(
             Vote.proposal_id == proposal.proposal_id,
-            Vote.user_id == v_in.user_id
+            Vote.user_id == voter_id
         ).first()
         if existing_vote:
             existing_vote.value = v_in.value.lower()
@@ -327,7 +345,7 @@ async def cast_vote(req: Union[CastVoteRequest, List[CastVoteRequest]], db: Sess
             vote = Vote(
                 vote_id=generate_id("vot"),
                 proposal_id=proposal.proposal_id,
-                user_id=v_in.user_id,
+                user_id=voter_id,
                 value=v_in.value.lower(),
                 weight=Decimal("1.0"),
                 comment=v_in.comment,
@@ -403,19 +421,30 @@ async def cast_vote(req: Union[CastVoteRequest, List[CastVoteRequest]], db: Sess
 
 
 @router.post("/votes/batch")
-async def cast_votes_batch(req: BatchVoteRequest, db: Session = Depends(get_db)):
-    """Batch multi-member voting for simulated or simultaneous member actions."""
-    votes_list = [CastVoteRequest(prp_id=req.prp_id, user_id=v.user_id, value=v.value, comment=v.comment) for v in req.votes]
-    return await cast_vote(votes_list, db)
+async def cast_votes_batch(
+    req: BatchVoteRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Batch voting for the authenticated caller's own votes."""
+    for v in req.votes:
+        if v.user_id != current_user.user_id:
+            raise HTTPException(status_code=403, detail="Cannot cast batch votes on behalf of another user")
+    votes_list = [CastVoteRequest(prp_id=req.prp_id, user_id=current_user.user_id, value=v.value, comment=v.comment) for v in req.votes]
+    return await cast_vote(votes_list, current_user=current_user, db=db)
 
 
 # --- Mode A Admin Controls ---
 
 @router.post("/consensus/mode-a/invoke")
-async def mode_a_invoke_ai(req: ModeAInvokeRequest, db: Session = Depends(get_db)):
+async def mode_a_invoke_ai(
+    req: ModeAInvokeRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     """Admin explicitly triggers AI reconciliation advice for a slot in Mode A. Gated to owner."""
     item, itinerary, trip = _get_item_and_trip(db, req.itm_id)
-    _verify_owner(trip, req.user_id)
+    _verify_owner(trip, current_user.user_id)
 
     consensus = db.query(SlotConsensus).filter(SlotConsensus.item_id == req.itm_id).first()
     if not consensus:
@@ -463,10 +492,14 @@ async def mode_a_invoke_ai(req: ModeAInvokeRequest, db: Session = Depends(get_db
 
 
 @router.post("/consensus/mode-a/accept")
-async def mode_a_accept(req: ModeAAcceptRequest, db: Session = Depends(get_db)):
+async def mode_a_accept(
+    req: ModeAAcceptRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     """Admin accepts the recommendation or proposal, locking it into the itinerary (CONFIRMED)."""
     item, itinerary, trip = _get_item_and_trip(db, req.itm_id)
-    _verify_owner(trip, req.user_id)
+    _verify_owner(trip, current_user.user_id)
 
     consensus = db.query(SlotConsensus).filter(SlotConsensus.item_id == req.itm_id).first()
     if not consensus:
@@ -506,10 +539,14 @@ async def mode_a_accept(req: ModeAAcceptRequest, db: Session = Depends(get_db)):
 
 
 @router.post("/consensus/mode-a/force-branch")
-async def mode_a_force_branch(req: ModeAForceBranchRequest, db: Session = Depends(get_db)):
+async def mode_a_force_branch(
+    req: ModeAForceBranchRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     """Admin overrides consensus and creates parallel branches for the slot."""
     item, itinerary, trip = _get_item_and_trip(db, req.itm_id)
-    _verify_owner(trip, req.user_id)
+    _verify_owner(trip, current_user.user_id)
 
     consensus = db.query(SlotConsensus).filter(SlotConsensus.item_id == req.itm_id).first()
     if not consensus:
@@ -570,10 +607,14 @@ async def mode_a_force_branch(req: ModeAForceBranchRequest, db: Session = Depend
 
 
 @router.post("/consensus/mode-a/extend")
-async def mode_a_extend(req: ModeAExtendRequest, db: Session = Depends(get_db)):
+async def mode_a_extend(
+    req: ModeAExtendRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     """Admin extends voting round without auto-branching."""
     item, itinerary, trip = _get_item_and_trip(db, req.itm_id)
-    _verify_owner(trip, req.user_id)
+    _verify_owner(trip, current_user.user_id)
 
     consensus = db.query(SlotConsensus).filter(SlotConsensus.item_id == req.itm_id).first()
     if not consensus:
@@ -605,10 +646,14 @@ async def mode_a_extend(req: ModeAExtendRequest, db: Session = Depends(get_db)):
 
 
 @router.post("/consensus/mode-a/direct-confirm")
-async def mode_a_direct_confirm(req: ModeADirectConfirmRequest, db: Session = Depends(get_db)):
+async def mode_a_direct_confirm(
+    req: ModeADirectConfirmRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     """Admin directly confirms any open proposal into the itinerary slot without waiting."""
     item, itinerary, trip = _get_item_and_trip(db, req.itm_id)
-    _verify_owner(trip, req.user_id)
+    _verify_owner(trip, current_user.user_id)
 
     proposal = db.query(Proposal).filter(Proposal.proposal_id == req.proposal_id).first()
     if not proposal:
@@ -650,15 +695,20 @@ async def mode_a_direct_confirm(req: ModeADirectConfirmRequest, db: Session = De
 
 
 @router.post("/consensus/reconcile")
-async def consensus_reconcile(req: ReconcileRequest, db: Session = Depends(get_db)):
+async def consensus_reconcile(
+    req: ReconcileRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     """Unified consensus reconciliation endpoint per PANCHAMI.md line 771."""
     proposal = db.query(Proposal).filter(Proposal.proposal_id == req.prp_id).first()
     if not proposal:
         raise HTTPException(status_code=404, detail="Proposal not found")
     item, itinerary, trip = _get_item_and_trip(db, proposal.target_item_id)
+    _verify_member(db, trip.trip_id, current_user.user_id)
 
     is_mode_a = (trip.mode or "").strip().lower() in ["mode a", "mode_a", "admin"]
-    user_id = req.user_id or trip.owner_user_id
+    user_id = current_user.user_id
 
     if is_mode_a:
         return await mode_a_invoke_ai(ModeAInvokeRequest(itm_id=item.item_id, user_id=user_id), db)
@@ -691,22 +741,27 @@ async def consensus_reconcile(req: ReconcileRequest, db: Session = Depends(get_d
 
 
 @router.post("/proposals/check-timer")
-async def check_timer(req: CheckTimerRequest, db: Session = Depends(get_db)):
+async def check_timer(
+    req: CheckTimerRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     """
     Evaluates the 10-minute voting window for a proposal (Mode NA).
-    advance_minutes simulates advancing clock. If window expired with 0 NO votes -> auto-confirms!
+    If window expired with 0 NO votes -> auto-confirms.
     """
     proposal = db.query(Proposal).filter(Proposal.proposal_id == req.prp_id).first()
     if not proposal:
         raise HTTPException(status_code=404, detail="Proposal not found")
     item, itinerary, trip = _get_item_and_trip(db, proposal.target_item_id)
+    _verify_member(db, trip.trip_id, current_user.user_id)
     consensus = db.query(SlotConsensus).filter(SlotConsensus.item_id == item.item_id).first()
 
-    now = datetime.now(timezone.utc) + timedelta(minutes=req.advance_minutes or 0.0)
+    now = datetime.now(timezone.utc)
     votes = db.query(Vote).filter(Vote.proposal_id == proposal.proposal_id).all()
     no_votes = [v for v in votes if v.value == "no"]
 
-    expired = proposal.closes_at is not None and now >= proposal.closes_at.replace(tzinfo=timezone.utc) if proposal.closes_at.tzinfo is None else now >= proposal.closes_at
+    expired = _is_deadline_expired(proposal.closes_at, now)
 
     auto_confirmed = False
     if expired and len(no_votes) == 0 and proposal.status == "open":
@@ -731,7 +786,6 @@ async def check_timer(req: CheckTimerRequest, db: Session = Depends(get_db)):
     return {
         "proposal_id": proposal.proposal_id,
         "closes_at": proposal.closes_at.isoformat() if proposal.closes_at else None,
-        "simulated_now": now.isoformat(),
         "expired": expired,
         "auto_confirmed": auto_confirmed,
         "no_votes_count": len(no_votes),

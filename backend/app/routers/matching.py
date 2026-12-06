@@ -2,13 +2,14 @@ from decimal import Decimal
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from ..database import get_db
+from ..errors import RFC7807ValidationRoute
 from ..models import User, UserPreference, Trip, TripMember, TourGuide, City
 from ..schemas.matching import GuideMatchInput
 from ..services.clerk_auth import get_current_user
 from ..ai.matching.group_compatibility_scorer import compute_group_compatibility
 from ..ai.matching.guide_compatibility_scorer import compute_guide_compatibility
 
-router = APIRouter()
+router = APIRouter(route_class=RFC7807ValidationRoute)
 
 @router.post("/api/solo-matching/groups")
 async def match_groups(

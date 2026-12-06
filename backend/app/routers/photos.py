@@ -8,12 +8,15 @@ from fastapi import APIRouter, UploadFile, File, Form, Depends, HTTPException, Q
 from sqlalchemy.orm import Session
 
 from ..database import get_db
+from ..dependencies import verify_trip_member
+from ..errors import RFC7807ValidationRoute
 from ..models.provided import Trip, TripMember, User
 from ..models.additive import Photo, PhotoPerson
+from ..services.clerk_auth import get_current_user
 
 logger = logging.getLogger("wandermatch.photos")
 
-router = APIRouter(prefix="/api", tags=["photos & memories"])
+router = APIRouter(prefix="/api", tags=["photos & memories"], route_class=RFC7807ValidationRoute)
 
 # Directory for static photo uploads
 UPLOAD_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "static", "uploads"))
@@ -37,6 +40,7 @@ async def upload_photo(
     caption: Optional[str] = Form(""),
     title: Optional[str] = Form("Trip Memory"),
     folder: Optional[str] = Form("All"),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """
@@ -47,7 +51,8 @@ async def upload_photo(
     4. Connects to separate DeepFace service if reachable, otherwise safely degrades without failing upload.
     """
     trip_id = trp_id or trpId
-    user_id = uploader_id or uploaderId
+    # Derive caller identity strictly from authenticated principal (never trust form uploader_id)
+    user_id = current_user.user_id
     upload_file = file or photo
 
     if not trip_id:
@@ -57,17 +62,13 @@ async def upload_photo(
     if not trip:
         raise HTTPException(status_code=404, detail=f"Trip '{trip_id}' not found")
 
-    # If uploader_id is given, verify user or default to owner
-    if not user_id:
-        user_id = trip.owner_user_id
-    else:
-        # Check membership
-        is_member = trip.owner_user_id == user_id or db.query(TripMember).filter(
-            TripMember.trip_id == trip_id,
-            TripMember.user_id == user_id
-        ).first() is not None
-        if not is_member:
-            raise HTTPException(status_code=403, detail="Uploader is not an authorized member of this trip")
+    # Check membership of authenticated caller
+    is_member = trip.owner_user_id == user_id or db.query(TripMember).filter(
+        TripMember.trip_id == trip_id,
+        TripMember.user_id == user_id
+    ).first() is not None
+    if not is_member:
+        raise HTTPException(status_code=403, detail="Uploader is not an authorized member of this trip")
 
     # Generate photo ID and save file
     pho_id = generate_id("pho")
@@ -151,12 +152,11 @@ def get_trip_photos(
     trp_id: str,
     folder: Optional[str] = None,
     taggedUserId: Optional[str] = None,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """Retrieve all photos for a trip directly from Neon PostgreSQL."""
-    trip = db.query(Trip).filter(Trip.trip_id == trp_id).first()
-    if not trip:
-        raise HTTPException(status_code=404, detail=f"Trip '{trp_id}' not found")
+    trip = verify_trip_member(db, trp_id, current_user.user_id)
 
     query = db.query(Photo).filter(Photo.trip_id == trp_id).order_by(Photo.created_at.desc())
     photos = query.all()
@@ -192,11 +192,14 @@ def get_trip_photos(
 
 
 @router.get("/photos/memories/{trp_id}")
-def get_memories_boards(trp_id: str, usrId: Optional[str] = None, db: Session = Depends(get_db)):
+def get_memories_boards(
+    trp_id: str,
+    usrId: Optional[str] = None,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     """Retrieve categorized Memories boards for a trip."""
-    trip = db.query(Trip).filter(Trip.trip_id == trp_id).first()
-    if not trip:
-        raise HTTPException(status_code=404, detail=f"Trip '{trp_id}' not found")
+    trip = verify_trip_member(db, trp_id, current_user.user_id)
 
     photos = db.query(Photo).filter(Photo.trip_id == trp_id).order_by(Photo.created_at.desc()).all()
 

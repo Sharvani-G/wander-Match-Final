@@ -2,12 +2,13 @@ import os
 from fastapi import APIRouter, Depends, HTTPException, Request, Header
 from sqlalchemy.orm import Session
 from ..database import get_db
+from ..errors import RFC7807ValidationRoute
 from ..models import User, UserPreference
 from ..schemas.user import PreferencesInput, ProfileUpdateInput, RegisterInput, LoginInput
 from ..services.clerk_auth import get_current_user
 from ..utils import generate_id
 
-router = APIRouter()
+router = APIRouter(route_class=RFC7807ValidationRoute)
 
 @router.post("/api/auth/register")
 async def register_user(body: RegisterInput, db: Session = Depends(get_db)):
