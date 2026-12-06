@@ -2,7 +2,7 @@
 from sqlalchemy import Column, String, Integer, SmallInteger, Boolean, Numeric, Date, DateTime, ForeignKey, CheckConstraint, UniqueConstraint, Text
 from sqlalchemy.orm import relationship
 from datetime import datetime
-from ..database import Base
+from .base import Base
 
 class User(Base):
     __tablename__ = 'users'
@@ -139,6 +139,7 @@ class Proposal(Base):
     cost_delta = Column(Numeric(12, 2))
     currency = Column(String(10), default='USD')
     closes_at = Column(DateTime, nullable=True)
+    consensus_cycle = Column(Integer, nullable=True, default=1)
     status = Column(String(50), default='open') # open / accepted / rejected / expired
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

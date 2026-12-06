@@ -4,5 +4,6 @@ from .provided import (
 )
 from .additive import (
     JoinRequest, SlotConsensus, Branch, BranchMember, RevisionHistory,
-    TripChatMessage, FaceProfile, Photo, PhotoPerson, TripInviteCode
+    TripChatMessage, FaceProfile, Photo, PhotoPerson, TripInviteCode,
+    SlotClarification
 )

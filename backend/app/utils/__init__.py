@@ -18,11 +18,22 @@ def parse_time(time_str: str | None, trip_start: date, day_index: int) -> dateti
         return datetime.utcnow()
 
 import secrets
+from .clock import IClock, SystemClock, FrozenClock
 
 def generate_invite_code() -> str:
     """Generate an 8-character cryptographically secure uppercase join code excluding ambiguous characters (0, O, 1, I, 5, S)."""
     unambiguous_alphabet = "2346789ABCDEFGHJKLMNPQRTUVWXY"
     chars = "".join(secrets.choice(unambiguous_alphabet) for _ in range(6))
     return f"WM{chars}"
+
+__all__ = [
+    "generate_id",
+    "parse_time",
+    "generate_invite_code",
+    "IClock",
+    "SystemClock",
+    "FrozenClock",
+]
+
 
 

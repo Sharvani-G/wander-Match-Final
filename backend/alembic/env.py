@@ -11,7 +11,7 @@ if backend_dir not in sys.path:
 
 load_dotenv(os.path.join(backend_dir, ".env"))
 
-from app.database import Base
+from app.models.base import Base
 from app.models.provided import *
 from app.models.additive import *
 
@@ -22,7 +22,7 @@ if config.config_file_name is not None:
 
 target_metadata = Base.metadata
 
-db_url = os.getenv("ALEMBIC_DATABASE_URL") or os.getenv("DATABASE_URL")
+db_url = config.get_main_option("sqlalchemy.url") or os.getenv("ALEMBIC_DATABASE_URL") or os.getenv("DATABASE_URL")
 if db_url:
     if db_url.startswith("postgres://"):
         db_url = db_url.replace("postgres://", "postgresql://", 1)

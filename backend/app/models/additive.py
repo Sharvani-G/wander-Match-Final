@@ -1,7 +1,7 @@
 # WanderMatch additive tables — extends PS-11 schema additively
 from sqlalchemy import Column, String, Integer, Boolean, Numeric, DateTime, ForeignKey, Text, UniqueConstraint, JSON
 from datetime import datetime
-from ..database import Base
+from .base import Base
 
 class JoinRequest(Base):
     __tablename__ = 'join_requests'
@@ -23,9 +23,15 @@ class SlotConsensus(Base):
     current_round = Column(Integer, default=1)
     consensus_cycle = Column(Integer, default=1)
     first_no_at = Column(DateTime, nullable=True) # set when first NO vote lands
+    closes_at = Column(DateTime, nullable=True) # authoritative countdown deadline (Decision #27, #31)
+    lease_token = Column(String(64), nullable=True) # active reconciliation lease token (Decision #17)
+    lease_expires_at = Column(DateTime, nullable=True) # lease expiration UTC timestamp
+    generation_attempts = Column(Integer, default=0) # bounded regeneration attempt counter
+    snapshot_fingerprint = Column(String(64), nullable=True) # SHA256 snapshot state fingerprint
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     __table_args__ = (UniqueConstraint('item_id', name='uq_slot_consensus_item'),)
+
 
 class Branch(Base):
     __tablename__ = 'branches'
@@ -103,4 +109,21 @@ class TripInviteCode(Base):
     expires_at = Column(DateTime, nullable=True)
     revoked_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+class SlotClarification(Base):
+    __tablename__ = 'slot_clarifications'
+    clarification_id = Column(Text, primary_key=True) # cla_ prefixed
+    item_id = Column(Text, ForeignKey('itinerary_items.item_id'), nullable=False)
+    vote_id = Column(Text, ForeignKey('votes.vote_id'), nullable=False)
+    user_id = Column(Text, ForeignKey('users.user_id'), nullable=False)
+    consensus_cycle = Column(Integer, default=1, nullable=False)
+    clarification_text = Column(Text, nullable=False)
+    extracted_constraints = Column(JSON, nullable=True)
+    revision = Column(Integer, default=1, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    __table_args__ = (
+        UniqueConstraint('vote_id', 'consensus_cycle', name='uq_slot_clarification_vote_cycle'),
+    )
+
 

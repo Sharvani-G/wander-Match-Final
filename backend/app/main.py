@@ -11,7 +11,8 @@ from . import models  # ensure all ORM models are registered
 from .websocket_manager import ws_manager
 
 # Ensure Base metadata is loaded
-Base.metadata.create_all(bind=engine)
+if not os.getenv("SKIP_DB_INIT"):
+    Base.metadata.create_all(bind=engine)
 
 app = FastAPI(title="WanderMatch API")
 
