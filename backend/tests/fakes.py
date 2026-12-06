@@ -348,14 +348,33 @@ class FakeTripService:
 
 
 class FakePhotoService:
-    """In-memory fake implementing IDomainPhotoService for isolated transport testing."""
+    """In-memory fake matching Sharvani's PhotoPersistenceService contract."""
 
     def __init__(self) -> None:
         self.photos: Dict[str, Dict[str, Any]] = {}
         self.tags: Dict[str, List[Dict[str, Any]]] = {}
         self.candidate_embeddings: Dict[str, List[Dict[str, Any]]] = {}
+        self.active_members: Optional[Dict[str, set[str]]] = None
+        self.raise_on_save: Optional[Exception] = None
+        self.raise_on_candidates: Optional[Exception] = None
+        self.raise_on_tags: Optional[Exception] = None
+        self.raise_on_tags_by_status: Dict[str, Exception] = {}
 
-    def get_candidate_member_embeddings(self, db: Any, trip_id: str) -> List[Dict[str, Any]]:
+    def get_candidate_member_embeddings(
+        self,
+        db: Any,
+        trip_id: str,
+        requesting_user_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        if self.raise_on_candidates is not None:
+            raise self.raise_on_candidates
+        if not trip_id:
+            raise EntityNotFoundError("Trip ID must not be empty")
+        if self.active_members is not None:
+            if not requesting_user_id or requesting_user_id not in self.active_members.get(trip_id, set()):
+                raise UnauthorizedDomainActionError(
+                    f"User '{requesting_user_id}' is not an active member of trip '{trip_id}'"
+                )
         return self.candidate_embeddings.get(trip_id, [])
 
     def save_uploaded_photo_record(
@@ -367,6 +386,14 @@ class FakePhotoService:
         photo_url: str,
         initial_status: str = "pending",
     ) -> Dict[str, Any]:
+        if self.raise_on_save is not None:
+            raise self.raise_on_save
+        if initial_status != "pending":
+            raise MalformedPayloadError(f"Invalid initial photo status: '{initial_status}'")
+        if self.active_members is not None and uploader_id not in self.active_members.get(trip_id, set()):
+            raise UnauthorizedDomainActionError(
+                f"Uploader '{uploader_id}' is not an active member of trip '{trip_id}'"
+            )
         record = {
             "photo_id": photo_id,
             "trip_id": trip_id,
@@ -384,18 +411,103 @@ class FakePhotoService:
         face_matches: List[Dict[str, Any]],
         final_status: str = "processed",
     ) -> List[Dict[str, Any]]:
-        if photo_id in self.photos:
-            self.photos[photo_id]["processing_status"] = final_status
+        if final_status in self.raise_on_tags_by_status:
+            raise self.raise_on_tags_by_status[final_status]
+        if self.raise_on_tags is not None:
+            raise self.raise_on_tags
+        if final_status not in ("processed", "failed"):
+            raise MalformedPayloadError(f"Invalid final photo status '{final_status}'")
+        if photo_id not in self.photos:
+            raise EntityNotFoundError(f"Photo '{photo_id}' not found")
+
+        photo = self.photos[photo_id]
+        if photo["processing_status"] == "processed" and final_status == "failed":
+            raise InvalidStateTransitionError(f"Stale failure rejected for photo '{photo_id}'")
+        if photo["processing_status"] == "failed":
+            if final_status == "failed":
+                return []
+            raise InvalidStateTransitionError(f"Photo '{photo_id}' is already in terminal 'failed' status")
+
+        if final_status == "failed":
+            photo["processing_status"] = "failed"
+            return []
+
+        deduped: Dict[str, float] = {}
+        for idx, match in enumerate(face_matches or []):
+            uid = match.get("user_id")
+            if not uid or not str(uid).strip():
+                raise MalformedPayloadError(f"Match item at index {idx} missing user_id")
+            clean_uid = str(uid).strip()
+            if self.active_members is not None and clean_uid not in self.active_members.get(photo["trip_id"], set()):
+                raise UnauthorizedDomainActionError(
+                    f"Matched user '{clean_uid}' is not an active member of trip '{photo['trip_id']}'"
+                )
+            if "confidence" not in match or match.get("confidence") is None or isinstance(match.get("confidence"), bool):
+                raise MalformedPayloadError(f"Match item at index {idx} missing valid numeric confidence")
+            conf = round(float(match["confidence"]), 3)
+            if conf < 0.0 or conf > 1.0:
+                raise MalformedPayloadError(f"Confidence at index {idx} out of [0.0, 1.0]")
+            if clean_uid not in deduped or conf > deduped[clean_uid]:
+                deduped[clean_uid] = conf
+
+        if photo["processing_status"] == "processed":
+            existing_tags = self.tags.get(photo_id, [])
+            existing_norm = {t["user_id"]: round(float(t["confidence"]), 3) for t in existing_tags}
+            if existing_norm == deduped:
+                return sorted(existing_tags, key=lambda t: t["user_id"])
+            raise InvalidStateTransitionError(
+                f"Conflicting match completion for already processed photo '{photo_id}'"
+            )
+
+        photo["processing_status"] = "processed"
         saved: List[Dict[str, Any]] = []
-        for idx, match in enumerate(face_matches):
+        for idx, (uid, conf) in enumerate(deduped.items()):
             saved.append(
                 {
                     "pp_id": f"php_fake_{idx + 1}",
                     "photo_id": photo_id,
-                    "user_id": match.get("user_id"),
-                    "confidence": match.get("confidence", 0.0),
-                    "box": match.get("box"),
+                    "user_id": uid,
+                    "confidence": conf,
                 }
             )
         self.tags[photo_id] = saved
         return saved
+
+
+class FakeFaceRecognitionAdapter:
+    """In-memory fake for FaceRecognitionAdapter."""
+
+    def __init__(self, result: Optional[Any] = None) -> None:
+        from backend.app.adapters.face_recognition_adapter import DeepFaceMatchResult
+
+        self.result = result or DeepFaceMatchResult(
+            is_success=True,
+            detected_faces_count=0,
+            matched_count=0,
+            unidentified_faces=False,
+            tags=[],
+            faces=[],
+            folder="Scenery",
+            status_code=200,
+        )
+        self.calls: List[Dict[str, Any]] = []
+
+    async def match_photo(
+        self,
+        *,
+        file_path: str,
+        filename: str,
+        content_type: str,
+        trip_id: str,
+        candidate_embeddings: List[Dict[str, Any]],
+    ) -> Any:
+        self.calls.append(
+            {
+                "file_path": file_path,
+                "filename": filename,
+                "content_type": content_type,
+                "trip_id": trip_id,
+                "candidate_embeddings": candidate_embeddings,
+            }
+        )
+        return self.result

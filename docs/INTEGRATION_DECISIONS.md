@@ -262,3 +262,63 @@
 - **Problem & Evidence:** `origin/sharvani-backend:consensus_service.py` returns `WINDOW_ACTIVE`, `WINDOW_CLOSED_ADVISORY`, `AUTO_CONFIRMED`, `RECONCILIATION_REQUIRED`, `ROUND_CAP_BRANCHED`, `NO_OPEN_PROPOSAL`, and terminal `CONFIRMED` / `BRANCHED`, and does **not** return `remaining_seconds`.
 - **Chosen Approach:** Removed `remaining_seconds` from `consensus.py`'s `check_timer` response and `FakeConsensusService`, handled terminal `CONFIRMED`/`BRANCHED` idempotently without duplicate WebSocket broadcasts, and kept broadcasts strictly post-service-commit.
 - **Panchami-Owned Files Affected:** `backend/app/routers/consensus.py`, `backend/tests/fakes.py`, `backend/tests/test_phase3_consensus_countdown.py`.
+
+---
+
+## 14. Phase 4 Integration Decision Register
+
+### `IDR-013` — Resilient DeepFace Multipart Adapter (`face_recognition_adapter.py`)
+- **Date:** 2026-12-07
+- **Status:** Implemented (Contract-verified with fakes/MockTransport; live worker runtime verification pending final integration checkpoint)
+- **Problem & Evidence:** `photos.py` previously sent a JSON `photo_url` to `/api/face/match-trip-photo` with inline `httpx` calls, silently degrading to `"completed"` on failure. `docs/PANCHAMI.md` §9.10 requires streaming multipart binary bytes + trip-scoped `candidate_embeddings` to `POST /api/face/match-photo` on port 8001.
+- **Chosen Approach:** Created `FaceRecognitionAdapter` (`backend/app/adapters/face_recognition_adapter.py`) and `get_face_recognition_adapter` (`backend/app/dependencies.py`), returning `DeepFaceMatchResult` and capturing `TimeoutException` (`ERR_WORKER_TIMEOUT` / 504), `RequestError` (`ERR_WORKER_UNAVAILABLE` / 503), and non-200 / bad JSON responses without leaking raw embeddings. Uses `httpx` `0.28.1`'s native `MultipartStream.__aiter__` with an open file handle (`with open(file_path, "rb") as stream:`), reading in `65536`-byte (64 KB) chunks (`FileField.CHUNK_SIZE`) without constructing a full-file `bytes` object in RAM and closing the file handle on success, error, and cancellation. (Note: `httpx.FileField.render_data` invokes `.read(65536)` synchronously per 64 KB chunk.)
+- **Alternatives Considered:** Calling `httpx.AsyncClient` inline inside `photos.py` (untestable without monkeypatching `httpx` globally and mixes transport with HTTP client logic).
+- **Reason:** Clean DI seam matching `docs/PANCHAMI.md` §3.1 and §9.10.
+- **Panchami-Owned Files Affected:** `backend/app/adapters/__init__.py`, `backend/app/adapters/face_recognition_adapter.py`, `backend/app/dependencies.py`, `backend/app/routers/photos.py`.
+- **Integration Consequences / Risks:** Full end-to-end runtime integration with live DeepFace + Neon DB happens at the FINAL integration checkpoint (not via early merge).
+
+### `IDR-014` — Streaming Multipart Validation, Size Limits & Failure Cleanup (`photos.py`)
+- **Date:** 2026-12-07
+- **Status:** Implemented
+- **Problem & Evidence:** `photos.py` previously called `await upload_file.read()` unbounded into memory, wrote empty `b""` placeholders when no file was sent, and left orphan files on disk if DB persistence failed.
+- **Chosen Approach:** Added `_validate_and_stream_upload` streaming 64 KB chunks to disk (`UPLOAD_DIR/{photo_id}{ext}`), enforcing `ALLOWED_IMAGE_EXTENSIONS` (`.jpg`, `.jpeg`, `.png`, `.webp`), `ALLOWED_IMAGE_CONTENT_TYPES`, `MAX_PHOTO_UPLOAD_BYTES` (`413` on overflow), `os.path.commonpath` traversal safety, and `_safe_cleanup_file` on any validation or `PhotoPersistenceService` failure.
+- **Alternatives Considered:** Buffering entire uploads in RAM via `await upload_file.read()` (DoS risk on large uploads).
+- **Reason:** Prevents OOM, path traversal, and orphaned upload artifacts.
+- **Panchami-Owned Files Affected:** `backend/app/routers/photos.py`, `backend/tests/test_phase4_photos_deepface.py`.
+
+### `IDR-015` — `PhotoPersistenceService` Orchestration, Status Mapping & Membership Distinction (`photos.py`)
+- **Date:** 2026-12-07
+- **Status:** Implemented (Contract-verified with `FakePhotoService`; live DB + migration runtime testing pending FINAL integration checkpoint)
+- **Problem & Evidence:** `origin/sharvani-backend:photo_service.py` requires `save_uploaded_photo_record(..., initial_status="pending")`, `get_candidate_member_embeddings(db, trip_id, requesting_user_id=...)` (checking `TripMember.status == "active"`), and `save_photo_tags_records(db, photo_id, face_matches, final_status="processed"|"failed")` (which commits internally and rejects missing/boolean/out-of-range confidences). Also, `docs/INTEGRATION_CONTRACT.md:L714` notes `DeepFace timeout -> 504`, whereas `docs/PANCHAMI.md` §9.10.9 specifies persisting `final_status="failed"` and returning `"processingStatus": "failed"` without emitting uncatalogued WebSocket events.
+- **Chosen Approach:** Wired `POST /api/photos` to `PhotoPersistenceService` via `Depends(get_photo_service)`, kept `verify_trip_member` as transport pre-check while never bypassing `PhotoPersistenceService`'s `status == "active"` enforcement, implemented `normalize_photo_tag_record` for both `PhotoPerson` ORM rows and `FakePhotoService` dicts, and mapped `'processed' -> "completed"` and `'failed' -> "failed"` cleanly in the HTTP response (zero duplicate `db.commit()` calls).
+- **Alternatives Considered:** Returning HTTP 504 instead of the persisted `"failed"` payload (would discard the persisted `photoId` and `"failed"` status from UI callers).
+- **Panchami-Owned Files Affected:** `backend/app/routers/photos.py`, `backend/tests/fakes.py`, `backend/tests/test_phase4_photos_deepface.py`.
+- **Remaining Dependencies / Risks:** Full runtime integration with Sharvani's `PhotoPersistenceService` and `photo_face_tags` target migration happens ONLY at the agreed FINAL integration checkpoint.
+
+### `IDR-016` — DeepFace `/api/face/match-photo` Instance-Counting Endpoint (`ai/DeepFace/`)
+- **Date:** 2026-12-07
+- **Status:** Implemented (Unit-tested with mocked `DeepFace.extract_faces`/`represent`; live ArcFace weights verification pending runtime environment)
+- **Problem & Evidence:** `ai/DeepFace` previously only exposed `POST /api/photos` (using its own SQLite `FaceProfile` table), whereas the main backend must pass trip-scoped `candidate_embeddings` from Neon PostgreSQL and distinguish `detected_faces_count == 0` (`Scenery`) from `detected_faces_count > 0, matched_count == 0` (`unidentified_faces=True`, `GroupPhotos`).
+- **Chosen Approach:** Added `match_photo_against_candidates` in `ai/DeepFace/backend/services/face/matching.py` (using `DeepFace.extract_faces(..., enforce_detection=True)` to avoid false full-image embeddings on scenery, assigning `face_index` + `box`) and `POST /api/face/match-photo` in `ai/DeepFace/backend/routers/face.py` offloaded via `asyncio.to_thread`.
+- **Panchami-Owned Files Affected:** `ai/DeepFace/backend/services/face/matching.py`, `ai/DeepFace/backend/routers/face.py`, `backend/tests/test_phase4_photos_deepface.py`.
+
+### `IDR-017` — Full Image-Content Decode Validation & DB/FS Consistency Ordering (Supersedes `IDR-014` Validation Scope)
+- **Date:** 2026-12-07
+- **Status:** Implemented
+- **Problem & Evidence:** Extension/MIME checks alone allow spoofed or corrupted payloads renamed to `.jpg` onto disk. Furthermore, `PhotoPersistenceService.save_uploaded_photo_record` commits internally (`photo_service.py:L114`); calling `get_candidate_member_embeddings` *after* `save_uploaded_photo_record` and deleting the file on error risked DB/FS split-brain, and uncaught `save_photo_tags_records` failures could leave `Photo` rows stuck in `'pending'`.
+- **Chosen Approach:**
+  1. `_validate_and_stream_upload` (`photos.py`) verifies extension/MIME agreement, leading magic bytes (`JPEG`/`PNG`/`WEBP`), bounded chunk size (`413` `HTTP_413_CONTENT_TOO_LARGE`), and full pixel decode via `PIL.Image.load()` (`asyncio.to_thread`), deleting invalid/corrupt files immediately.
+  2. `upload_photo` calls `get_candidate_member_embeddings` **before** `save_uploaded_photo_record`; pre-commit failures clean up the disk file.
+  3. Once `save_uploaded_photo_record` commits, the disk file is **never** deleted on downstream errors. If `save_photo_tags_records(..., final_status="processed")` fails, `upload_photo` attempts `save_photo_tags_records(..., [], final_status="failed")` and returns an RFC 7807 error; if failed-status persistence also fails, it preserves the file and returns RFC 7807 `500` (`ERR_PHOTO_TAG_AND_FAILED_STATUS_PERSISTENCE` / `ERR_PHOTO_FAILED_STATUS_PERSISTENCE`) without claiming success.
+- **Remaining Dependencies / Risks:** Full runtime integration across Neon PostgreSQL + live disk storage + `photo_face_tags` migration remains scheduled for the FINAL integration checkpoint (no early merge).
+- **Panchami-Owned Files Affected:** `backend/app/routers/photos.py`, `backend/tests/fakes.py`, `backend/tests/test_auth_identity_phase1d.py`, `backend/tests/test_phase4_photos_deepface.py`.
+
+### `IDR-018` — DeepFace Embedding Validation, Decompression-Bomb Protection & Chunked Adapter Reads
+- **Date:** 2026-12-07
+- **Status:** Implemented
+- **Problem & Evidence:** Unvalidated candidate vectors (wrong dimension, `bool`, `NaN`/`Inf`, or incompatible `model_version`) could raise `ValueError` in `np.dot`, aborting matching for valid candidates. Additionally, `PIL.Image.DecompressionBombError` inherits directly from `Exception` (not `OSError`/`ValueError`), and `DecompressionBombWarning` only warns below `2 * MAX_IMAGE_PIXELS`.
+- **Chosen Approach:**
+  1. Added `_is_compatible_model_version` (`ArcFace*`) and `_coerce_valid_vector` (finite numeric length-matched check) in `ai/DeepFace/backend/services/face/matching.py` to skip malformed candidates safely without altering `CONFIDENCE_THRESHOLD = 0.90`.
+  2. In `backend/app/routers/photos.py`, set `DEFAULT_MAX_IMAGE_PIXELS = 25_000_000` (`MAX_IMAGE_PIXELS` env), promoted `Image.DecompressionBombWarning` to error inside `_verify_decoded_image`, and caught `DecompressionBombError`/`DecompressionBombWarning` with immediate `_safe_cleanup_file` and RFC 7807 `400` (`ERR_IMAGE_DECOMPRESSION_BOMB`).
+  3. In `FaceRecognitionAdapter.match_photo`, passed an open file handle (`with open(file_path, "rb")`) directly to `httpx` (`FileField.CHUNK_SIZE = 65536`) for bounded 64 KB chunked multipart transfer with guaranteed file-handle closure.
+- **Panchami-Owned Files Affected:** `ai/DeepFace/backend/services/face/matching.py`, `backend/app/routers/photos.py`, `backend/app/adapters/face_recognition_adapter.py`, `backend/tests/test_phase4_photos_deepface.py`.

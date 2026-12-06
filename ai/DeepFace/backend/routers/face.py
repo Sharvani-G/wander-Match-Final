@@ -1,3 +1,5 @@
+import asyncio
+import json
 from fastapi import APIRouter, UploadFile, File, Form, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from typing import Optional
@@ -5,6 +7,7 @@ from typing import Optional
 try:
     from backend.database import get_db
     from backend.services.face.registration import register_face
+    from backend.services.face.matching import match_photo_against_candidates
     from backend.services.face.models import (
         FaceProfile,
         User,
@@ -14,6 +17,7 @@ try:
 except ImportError:
     from ..database import get_db
     from ..services.face.registration import register_face
+    from ..services.face.matching import match_photo_against_candidates
     from ..services.face.models import (
         FaceProfile,
         User,
@@ -120,3 +124,31 @@ def get_face_registration_status(
         "fcpId": fcp.fcp_id if fcp else None,
         "registeredAt": fcp.created_at.isoformat() if fcp and fcp.created_at else None,
     }
+
+
+@router.post("/match-photo")
+async def api_match_photo(
+    file: UploadFile = File(...),
+    trip_id: str = Form(...),
+    candidate_embeddings: str = Form("[]"),
+):
+    """Streamed multipart photo matching against trip-scoped candidate embeddings."""
+    try:
+        candidates = json.loads(candidate_embeddings or "[]")
+        if not isinstance(candidates, list):
+            raise ValueError("candidate_embeddings must be a JSON list")
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid candidate_embeddings JSON: {exc}",
+        ) from exc
+
+    photo_bytes = await file.read()
+    if not photo_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Empty image file uploaded.",
+        )
+
+    result = await asyncio.to_thread(match_photo_against_candidates, photo_bytes, candidates)
+    return {"trip_id": trip_id, **result}

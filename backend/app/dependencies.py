@@ -99,3 +99,10 @@ def get_security_service(db: Session = Depends(get_db)) -> Any:
     return _load_domain_service_instance(
         "security_service", "SecurityService", "security_service"
     )
+
+
+def get_face_recognition_adapter() -> Any:
+    """Provide Panchami's DeepFace HTTP adapter (overridable in tests)."""
+    from .adapters.face_recognition_adapter import FaceRecognitionAdapter
+
+    return FaceRecognitionAdapter()

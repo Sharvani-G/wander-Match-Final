@@ -106,15 +106,30 @@ def test_photos_upload_uses_authenticated_user_not_spoofed_uploader_id(mock_user
     db = _FakeIdentityDB({Trip: [trip], TripMember: []})
     monkeypatch.setattr(photos, "UPLOAD_DIR", str(tmp_path))
 
+    from backend.app.dependencies import get_face_recognition_adapter, get_photo_service
+    from backend.tests.fakes import FakeFaceRecognitionAdapter, FakePhotoService
+
+    fake_photo_svc = FakePhotoService()
+    fake_face_adapter = FakeFaceRecognitionAdapter()
+
     app = FastAPI()
     app.include_router(photos.router)
     app.dependency_overrides[get_current_user] = lambda: mock_user
     app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_photo_service] = lambda: fake_photo_svc
+    app.dependency_overrides[get_face_recognition_adapter] = lambda: fake_face_adapter
+    import io
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (4, 4), color=(10, 20, 30)).save(buf, format="JPEG")
+    jpeg_bytes = buf.getvalue()
+
     try:
         client = TestClient(app)
         res = client.post(
             "/api/photos",
-            files={"file": ("beach.jpg", b"jpegbytes", "image/jpeg")},
+            files={"file": ("beach.jpg", jpeg_bytes, "image/jpeg")},
             data={"trpId": "trp_1", "uploaderId": "usr_spoofed", "uploader_id": "usr_spoofed"},
         )
         assert res.status_code == 200
@@ -136,10 +151,18 @@ def test_photos_get_preserves_tagged_user_id_filter(mock_user):
     tag = SimpleNamespace(photo_id="pho_1", user_id="usr_target_bob", confidence=0.96)
     db = _FakeIdentityDB({Trip: [trip], Photo: [photo], User: [], PhotoPerson: [tag]})
 
+    from backend.app.dependencies import get_face_recognition_adapter, get_photo_service
+    from backend.tests.fakes import FakeFaceRecognitionAdapter, FakePhotoService
+
+    fake_photo_svc = FakePhotoService()
+    fake_face_adapter = FakeFaceRecognitionAdapter()
+
     app = FastAPI()
     app.include_router(photos.router)
     app.dependency_overrides[get_current_user] = lambda: mock_user
     app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_photo_service] = lambda: fake_photo_svc
+    app.dependency_overrides[get_face_recognition_adapter] = lambda: fake_face_adapter
     try:
         client = TestClient(app)
         res = client.get("/api/photos/trp_1?taggedUserId=usr_target_bob")
