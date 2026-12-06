@@ -1,9 +1,10 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import logging
 from typing import Any, Dict, List, Optional, Union
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.orm import Session
 
@@ -14,14 +15,20 @@ from ..dependencies import (
     get_voting_service,
     verify_trip_member,
 )
-from ..errors import RFC7807ValidationRoute, pydantic_validation_error_to_problem_response
+from ..errors import (
+    RFC7807ValidationRoute,
+    problem_detail_response,
+    pydantic_validation_error_to_problem_response,
+)
 from ..models.provided import Trip, TripMember, Itinerary, ItineraryItem, Proposal, Vote, User
-from ..models.additive import SlotConsensus, Branch, BranchMember, RevisionHistory
-from ..schemas.proposal import CheckTimerRequest, ProposalCreate
+from ..models.additive import SlotConsensus, Branch, BranchMember, RevisionHistory, TripChatMessage
+from ..schemas.proposal import ChatProposeRequest, CheckTimerRequest, ProposalCreate
 from ..schemas.vote import VoteCreate
 from ..services.clerk_auth import get_current_user
 from ..websocket_manager import ws_manager
 
+
+logger = logging.getLogger("wandermatch.consensus")
 
 router = APIRouter(prefix="/api", tags=["consensus & proposals"], route_class=RFC7807ValidationRoute)
 
@@ -795,3 +802,246 @@ async def check_timer(
         "current_round": result.get("current_round"),
         "itinerary_version": result.get("itinerary_version"),
     }
+
+
+async def _propose_from_chat_message(
+    msg_id: str,
+    req: Optional[ChatProposeRequest],
+    request: Request,
+    current_user: User,
+    db: Session,
+    consensus_service: Any,
+):
+    """Shared handler for POST /api/chat/{msg_id}/propose and POST /api/messages/{msg_id}/propose."""
+    msg = db.query(TripChatMessage).filter(TripChatMessage.message_id == msg_id).first()
+    if not msg:
+        return problem_detail_response(
+            error_type="chat-message-not-found",
+            title="Not Found",
+            status=404,
+            detail=f"Chat message '{msg_id}' not found.",
+            instance=request.url.path,
+            code="ERR_CHAT_MESSAGE_NOT_FOUND",
+        )
+
+    verify_trip_member(db, msg.trip_id, current_user.user_id)
+
+    if msg.proposal_ref_id:
+        proposal = db.query(Proposal).filter(Proposal.proposal_id == msg.proposal_ref_id).first()
+        if not proposal:
+            return problem_detail_response(
+                error_type="proposal-not-found",
+                title="Not Found",
+                status=404,
+                detail=f"Referenced proposal '{msg.proposal_ref_id}' not found.",
+                instance=request.url.path,
+                code="ERR_PROPOSAL_NOT_FOUND",
+            )
+        itinerary = db.query(Itinerary).filter(Itinerary.itinerary_id == proposal.itinerary_id).first()
+        if not itinerary or itinerary.trip_id != msg.trip_id:
+            return problem_detail_response(
+                error_type="proposal-scope-mismatch",
+                title="Conflict",
+                status=409,
+                detail="Referenced proposal does not belong to the chat message's trip.",
+                instance=request.url.path,
+                code="ERR_PROPOSAL_SCOPE_MISMATCH",
+            )
+        item_id = proposal.target_item_id
+        if not item_id:
+            return problem_detail_response(
+                error_type="proposal-missing-target",
+                title="Bad Request",
+                status=400,
+                detail=f"Referenced proposal '{proposal.proposal_id}' has no target slot item.",
+                instance=request.url.path,
+                code="ERR_PROPOSAL_MISSING_TARGET_ITEM",
+            )
+        if req is not None and req.item_id and req.item_id.strip() != item_id:
+            return problem_detail_response(
+                error_type="chat-propose-item-conflict",
+                title="Conflict",
+                status=409,
+                detail="Supplied itemId conflicts with referenced proposal's target slot.",
+                instance=request.url.path,
+                code="ERR_CHAT_PROPOSE_ITEM_CONFLICT",
+            )
+        expected_version = (
+            req.expected_version
+            if (req is not None and req.expected_version is not None)
+            else itinerary.version
+        )
+        proposed_item_data: Dict[str, Any] = {
+            "proposal_id": proposal.proposal_id,
+            "title": proposal.title,
+        }
+    else:
+        if req is None or not (req.item_id and req.item_id.strip()):
+            return problem_detail_response(
+                error_type="chat-propose-target-required",
+                title="Validation Error",
+                status=400,
+                detail="Chat message has no proposalRefId; itemId is required to propose a slot change.",
+                instance=request.url.path,
+                code="ERR_CHAT_PROPOSE_TARGET_REQUIRED",
+            )
+        item_id = req.item_id.strip()
+        item, itinerary, trip = _get_item_and_trip(db, item_id)
+        if trip.trip_id != msg.trip_id:
+            return problem_detail_response(
+                error_type="proposal-scope-mismatch",
+                title="Conflict",
+                status=409,
+                detail="Target slot does not belong to the chat message's trip.",
+                instance=request.url.path,
+                code="ERR_PROPOSAL_SCOPE_MISMATCH",
+            )
+        expected_version = (
+            req.expected_version if req.expected_version is not None else itinerary.version
+        )
+        raw_content = (msg.content or "").strip()
+        title_val = (req.title or raw_content)[:120].strip()
+        if len(title_val) < 3:
+            return problem_detail_response(
+                error_type="validation-error",
+                title="Validation Error",
+                status=400,
+                detail="Proposal title must be at least 3 characters.",
+                instance=request.url.path,
+                code="ERR_VALIDATION",
+            )
+        rationale_val = req.rationale or (
+            raw_content if len(raw_content) >= 10 else "Proposed from trip chat discussion."
+        )
+        proposed_item_data = {
+            "title": title_val,
+            "rationale": rationale_val[:500],
+            "cost_delta": req.cost_delta or "0.00",
+            "currency": req.currency or getattr(item, "currency", None) or "USD",
+            "entity_type": req.entity_type or getattr(item, "entity_type", None) or "poi",
+            "entity_id": req.entity_id,
+        }
+
+    result = consensus_service.process_chat_unanimous_override(
+        db=db,
+        item_id=item_id,
+        proposed_item_data=proposed_item_data,
+        agreeing_user_ids=None,
+        expected_version=expected_version,
+        actor_user_id=current_user.user_id,
+    )
+
+    outcome_status = result.get("status")
+    resolved_slot_id = result.get("slot_id", item_id)
+    resolved_proposal_id = result.get("proposal_id")
+
+    if outcome_status == "CONFIRMED":
+        try:
+            await ws_manager.broadcast_event(
+                msg.trip_id,
+                "slotStatusChanged",
+                {
+                    "itmId": resolved_slot_id,
+                    "slotStatus": "CONFIRMED",
+                    "acceptedProposalId": resolved_proposal_id,
+                    "itineraryVersion": result.get("itinerary_version"),
+                },
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to broadcast slotStatusChanged for trip '%s' slot '%s': %s",
+                msg.trip_id,
+                resolved_slot_id,
+                type(exc).__name__,
+            )
+    elif outcome_status == "QUEUED_AS_PROPOSAL":
+        proposal_evt: Dict[str, Any] = {
+            "prpId": resolved_proposal_id,
+            "itnId": resolved_slot_id,
+            "proposedByUserId": current_user.user_id,
+            "title": result.get("title") or proposed_item_data.get("title"),
+            "status": "open",
+        }
+        rationale_val = result.get("rationale") if "rationale" in result else proposed_item_data.get("rationale")
+        if rationale_val is not None:
+            proposal_evt["rationale"] = rationale_val
+        cost_val = result.get("cost_delta") if "cost_delta" in result else proposed_item_data.get("cost_delta")
+        if cost_val is not None:
+            proposal_evt["costDelta"] = str(cost_val)
+        currency_val = result.get("currency") if "currency" in result else proposed_item_data.get("currency")
+        if currency_val is not None:
+            proposal_evt["currency"] = currency_val
+        try:
+            await ws_manager.broadcast_event(
+                msg.trip_id,
+                "proposalCreated",
+                {
+                    "itmId": resolved_slot_id,
+                    "proposal": proposal_evt,
+                },
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to broadcast proposalCreated for trip '%s' proposal '%s': %s",
+                msg.trip_id,
+                resolved_proposal_id,
+                type(exc).__name__,
+            )
+
+    response: Dict[str, Any] = {
+        "status": outcome_status,
+        "slot_id": resolved_slot_id,
+        "slotId": resolved_slot_id,
+        "proposal_id": resolved_proposal_id,
+        "proposalId": resolved_proposal_id,
+    }
+    if "itinerary_version" in result:
+        response["itinerary_version"] = result["itinerary_version"]
+        response["itineraryVersion"] = result["itinerary_version"]
+    if "confirmed_by" in result:
+        response["confirmed_by"] = result["confirmed_by"]
+    if "mode" in result:
+        response["mode"] = result["mode"]
+    if "idempotent" in result:
+        response["idempotent"] = result["idempotent"]
+    return response
+
+
+@router.post("/chat/{msg_id}/propose")
+async def propose_from_chat(
+    msg_id: str,
+    request: Request,
+    req: Optional[ChatProposeRequest] = Body(default=None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    consensus_service: Any = Depends(get_consensus_service),
+):
+    """Canonical chat-to-proposal endpoint (docs/PANCHAMI.md §9.8.C)."""
+    return await _propose_from_chat_message(
+        msg_id=msg_id,
+        req=req,
+        request=request,
+        current_user=current_user,
+        db=db,
+        consensus_service=consensus_service,
+    )
+
+
+@router.post("/messages/{msg_id}/propose")
+async def propose_from_message_alias(
+    msg_id: str,
+    request: Request,
+    req: Optional[ChatProposeRequest] = Body(default=None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    consensus_service: Any = Depends(get_consensus_service),
+):
+    """Frontend-compatible alias for chat-to-proposal (origin/niki-ui api.ts)."""
+    return await _propose_from_chat_message(
+        msg_id=msg_id,
+        req=req,
+        request=request,
+        current_user=current_user,
+        db=db,
+        consensus_service=consensus_service,
+    )

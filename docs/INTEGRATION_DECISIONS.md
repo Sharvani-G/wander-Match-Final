@@ -336,3 +336,15 @@
   2. Added `ChatMessageInput.validate_content` (`backend/app/schemas/trip.py`) trimming whitespace, rejecting empty messages, and enforcing `MAX_CHAT_CONTENT_LENGTH = 2000` (`422` RFC 7807). Unsupported frontend fields (`attachment`, `replyToMessageId`, `replyToSender`, `replyToContent`) are ignored without inventing DB persistence.
   3. Broadcast `newChatMessage` via `ws_manager.broadcast_event` strictly after `db.commit()`, including both `PANCHAMI.md` (`messageId`, `tripId`, `userId`, `senderName`, `content`, `createdAt`) and `INTEGRATION_CONTRACT.md`/`niki-ui` (`msgId`, `usrId`, `displayName`, `text`, `sentAt`) fields. Post-commit WebSocket delivery failures are logged and do not roll back or fail the persisted HTTP response.
 - **Panchami-Owned Files Affected:** `backend/app/schemas/trip.py`, `backend/app/routers/trips.py`, `backend/tests/test_phase5a1_chat.py`.
+
+### `IDR-020` — Chat-to-Proposal Integration & Persisted-Vote Unanimity (`consensus.py`)
+- **Date:** 2026-12-07
+- **Status:** Implemented (Phase 5A.2; contract-verified with `FakeConsensusService`, live runtime testing pending FINAL integration checkpoint)
+- **Problem & Evidence:** `docs/PANCHAMI.md` §9.8.C specifies `POST /api/chat/{msg_id}/propose`, while `origin/niki-ui:frontend/src/lib/api.ts:L328` calls `POST /api/messages/{msg_id}/propose` with an empty body. `origin/sharvani-backend:consensus_service.py` implements `ConsensusDomainService.process_chat_unanimous_override(db, item_id, proposed_item_data, agreeing_user_ids, expected_version, actor_user_id)`, which requires persisted `YES` votes from all active non-viewer electorate members on a single proposal and fails closed if `agreeing_user_ids` claims unverified unanimity.
+- **Chosen Approach:**
+  1. Mounted both `POST /api/chat/{msg_id}/propose` and `POST /api/messages/{msg_id}/propose` in `backend/app/routers/consensus.py` via `_propose_from_chat_message`, enforcing `verify_trip_member` before accessing proposal/itinerary records.
+  2. When `TripChatMessage.proposal_ref_id` is present, resolved the referenced `Proposal`, verified trip scope, rejected conflicting caller `itemId`, and passed `{"proposal_id": proposal.proposal_id, "title": proposal.title}` + `expected_version`.
+  3. When `proposal_ref_id` is absent, rejected empty-body / missing-`itemId` calls with RFC 7807 `400` (`ERR_CHAT_PROPOSE_TARGET_REQUIRED`) instead of guessing a slot.
+  4. Always passed `agreeing_user_ids=None` so unanimity is evaluated strictly from persisted `Vote` rows, never from chat text or client-supplied arrays.
+  5. Broadcast `slotStatusChanged` on `CONFIRMED` and `proposalCreated` on `QUEUED_AS_PROPOSAL` strictly post-service-completion, and suppressed duplicate broadcasts on `ALREADY_CONFIRMED`.
+- **Panchami-Owned Files Affected:** `backend/app/schemas/proposal.py`, `backend/app/routers/consensus.py`, `backend/tests/fakes.py`, `backend/tests/test_phase5a2_chat_propose.py`.

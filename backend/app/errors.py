@@ -155,6 +155,12 @@ _DOMAIN_ERROR_STATUS_MAP: Dict[str, tuple[int, str, str, str]] = {
         "Conflict",
         "ERR_INELIGIBLE_CANDIDATE",
     ),
+    "ConsensusNotReachedError": (
+        409,
+        "consensus-not-reached",
+        "Conflict",
+        "ERR_CONSENSUS_NOT_REACHED",
+    ),
     "ProposalScopeMismatchError": (
         409,
         "proposal-scope-mismatch",

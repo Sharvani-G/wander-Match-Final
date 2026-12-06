@@ -36,6 +36,10 @@ class IneligibleCandidateError(DomainError):
     pass
 
 
+class ConsensusNotReachedError(DomainError):
+    pass
+
+
 class ProposalScopeMismatchError(DomainError):
     pass
 
@@ -119,6 +123,9 @@ class FakeConsensusService:
         self.timer_responses: Dict[str, Dict[str, Any]] = {}
         self.timer_calls: List[Dict[str, Any]] = []
         self.raise_on_timer: Optional[Exception] = None
+        self.chat_override_calls: List[Dict[str, Any]] = []
+        self.chat_override_responses: Dict[str, Dict[str, Any]] = {}
+        self.raise_on_chat_override: Optional[Exception] = None
 
     def check_and_advance_slot_timer(
         self,
@@ -143,6 +150,34 @@ class FakeConsensusService:
             "item_id": item_id,
             "closes_at": "2026-10-29T12:10:00+00:00",
             "current_round": 1,
+        }
+
+    def process_chat_unanimous_override(
+        self,
+        db: Any,
+        item_id: str,
+        proposed_item_data: Dict[str, Any],
+        agreeing_user_ids: Optional[List[str]],
+        expected_version: int,
+        actor_user_id: str,
+    ) -> Dict[str, Any]:
+        self.chat_override_calls.append(
+            {
+                "item_id": item_id,
+                "proposed_item_data": dict(proposed_item_data),
+                "agreeing_user_ids": agreeing_user_ids,
+                "expected_version": expected_version,
+                "actor_user_id": actor_user_id,
+            }
+        )
+        if self.raise_on_chat_override is not None:
+            raise self.raise_on_chat_override
+        if item_id in self.chat_override_responses:
+            return dict(self.chat_override_responses[item_id])
+        return {
+            "status": "QUEUED_AS_PROPOSAL",
+            "proposal_id": f"prp_chat_{len(self.chat_override_calls)}",
+            "slot_id": item_id,
         }
 
     def check_and_expire_timer(self, db: Any, proposal_id: str) -> Dict[str, Any]:

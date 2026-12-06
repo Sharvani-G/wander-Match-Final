@@ -77,3 +77,32 @@ class ReconcileRequest(CamelModel):
     """Request wire model for POST /api/consensus/reconcile (§9.5.A)."""
 
     prp_id: str = Field(..., alias="prpId")
+
+
+class ChatProposeRequest(CamelModel):
+    """Optional request body for POST /api/chat/{msg_id}/propose and /api/messages/{msg_id}/propose."""
+
+    item_id: Optional[str] = Field(None, alias="itemId")
+    expected_version: Optional[int] = Field(None, alias="expectedVersion")
+    title: Optional[str] = Field(None, min_length=3, max_length=120)
+    rationale: Optional[str] = Field(None, min_length=10, max_length=500)
+    entity_type: Optional[str] = Field(None, alias="entityType")
+    entity_id: Optional[str] = Field(None, alias="entityId")
+    cost_delta: Optional[str] = Field(None, alias="costDelta")
+    currency: Optional[str] = Field(None, min_length=3, max_length=3)
+
+    @field_validator("entity_type")
+    @classmethod
+    def validate_optional_entity_type(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        if v not in LEGAL_ENTITY_TYPES:
+            raise ValueError(f"VAL_INVALID_ENTITY_TYPE: '{v}' is not a legal entity_type")
+        return v
+
+    @field_validator("cost_delta")
+    @classmethod
+    def validate_optional_cost_delta(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        return normalize_decimal_string(v, field_name="costDelta")
