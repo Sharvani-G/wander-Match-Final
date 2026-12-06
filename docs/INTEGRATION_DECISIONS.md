@@ -348,3 +348,13 @@
   4. Always passed `agreeing_user_ids=None` so unanimity is evaluated strictly from persisted `Vote` rows, never from chat text or client-supplied arrays.
   5. Broadcast `slotStatusChanged` on `CONFIRMED` and `proposalCreated` on `QUEUED_AS_PROPOSAL` strictly post-service-completion, and suppressed duplicate broadcasts on `ALREADY_CONFIRMED`.
 - **Panchami-Owned Files Affected:** `backend/app/schemas/proposal.py`, `backend/app/routers/consensus.py`, `backend/tests/fakes.py`, `backend/tests/test_phase5a2_chat_propose.py`.
+
+### `IDR-021` — Branch Listing, Confirmation & Modification Transport Implementation (`consensus.py`)
+- **Date:** 2026-12-07
+- **Status:** Implemented (Phase 5B; awaiting FINAL integration checkpoint for PostgreSQL `FOR UPDATE` and AI sub-group revision wiring)
+- **Problem & Evidence:** `docs/PANCHAMI.md` §9.7 references `sharvani_consensus_service.confirm_branch_member`, and `origin/niki-ui` calls `GET /api/items/{itmId}/branches`, `POST /api/branches/{brcId}/confirm`, and `POST /api/branches/{brcId}/modify` (`{ comment }`). However, `origin/sharvani-backend:consensus_service.py` does not implement `confirm_branch_member` or a branch modification service, and `Branch` has no modification-comment column.
+- **Chosen Approach:**
+  1. Mounted both `GET /api/branches/{itm_id}` and `GET /api/items/{itm_id}/branches` in `backend/app/routers/consensus.py`, enforcing `verify_trip_member` and serializing `Branch` / `BranchMember` into the exact `niki-ui` contract (`frontend/src/types/branch.ts`) with deterministic ordering.
+  2. Implemented `POST /api/branches/{brc_id}/confirm` directly against `Branch`, `BranchMember`, and `SlotConsensus` using `with_for_update()` row locks, idempotent member confirmation, branch finalization (`FINALIZED`) when all branch members confirm, and slot confirmation (`CONFIRMED`) when all top-level (`parent_branch_id IS NULL`) branches finalize, broadcasting `branchConfirmed` and `slotStatusChanged` strictly post-commit. (Note: SQLite unit tests do not enforce `FOR UPDATE` row locks; PostgreSQL enforces them at runtime.)
+  3. Implemented `POST /api/branches/{brc_id}/modify` (`BranchModifyRequest` rejecting blank/oversized comments), recording an explicit `RevisionHistory` entry (`snapshot_type="BRANCH_MODIFICATION_NOTE"`) for non-finalized branches without inventing `Branch` columns or AI sub-group regeneration.
+- **Panchami-Owned Files Affected:** `backend/app/schemas/proposal.py`, `backend/app/routers/consensus.py`, `backend/tests/test_phase5b_branches.py`.

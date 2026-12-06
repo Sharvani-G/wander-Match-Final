@@ -22,7 +22,7 @@ from ..errors import (
 )
 from ..models.provided import Trip, TripMember, Itinerary, ItineraryItem, Proposal, Vote, User
 from ..models.additive import SlotConsensus, Branch, BranchMember, RevisionHistory, TripChatMessage
-from ..schemas.proposal import ChatProposeRequest, CheckTimerRequest, ProposalCreate
+from ..schemas.proposal import BranchModifyRequest, ChatProposeRequest, CheckTimerRequest, ProposalCreate
 from ..schemas.vote import VoteCreate
 from ..services.clerk_auth import get_current_user
 from ..websocket_manager import ws_manager
@@ -1045,3 +1045,350 @@ async def propose_from_message_alias(
         db=db,
         consensus_service=consensus_service,
     )
+
+
+# --- Branch Listing, Confirmation & Modification (Phase 5B) ---
+
+
+def _serialize_branch(db: Session, branch: Branch) -> Dict[str, Any]:
+    """Serialize Branch ORM row into the camelCase contract expected by niki-ui."""
+    members = (
+        db.query(BranchMember)
+        .filter(BranchMember.branch_id == branch.branch_id)
+        .order_by(BranchMember.created_at.asc(), BranchMember.member_id.asc())
+        .all()
+    )
+    member_dtos = []
+    for m in members:
+        usr = db.query(User).filter(User.user_id == m.user_id).first()
+        member_dtos.append(
+            {
+                "bmcId": m.member_id,
+                "brcId": m.branch_id,
+                "usrId": m.user_id,
+                "displayName": usr.display_name if usr and getattr(usr, "display_name", None) else m.user_id,
+                "confirmed": bool(m.confirmed),
+            }
+        )
+    cost_str = (
+        f"{Decimal(str(branch.cost_delta)):.2f}"
+        if branch.cost_delta is not None
+        else "0.00"
+    )
+    return {
+        "brcId": branch.branch_id,
+        "itmId": branch.item_id,
+        "parentBranchId": branch.parent_branch_id,
+        "title": branch.title,
+        "rationale": branch.rationale or "",
+        "entityType": branch.entity_type,
+        "entityId": branch.entity_id,
+        "costDelta": cost_str,
+        "currency": branch.currency or "USD",
+        "status": branch.status,
+        "members": member_dtos,
+    }
+
+
+def _list_branches_for_item(itm_id: str, current_user: User, db: Session) -> List[Dict[str, Any]]:
+    """Authorize trip membership and return deterministically ordered branches for a slot."""
+    item, itinerary, trip = _get_item_and_trip(db, itm_id)
+    verify_trip_member(db, trip.trip_id, current_user.user_id)
+    branches = (
+        db.query(Branch)
+        .filter(Branch.item_id == itm_id)
+        .order_by(Branch.created_at.asc(), Branch.branch_id.asc())
+        .all()
+    )
+    return [_serialize_branch(db, b) for b in branches]
+
+
+@router.get("/branches/{itm_id}")
+async def get_branches_for_slot(
+    itm_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Canonical branch listing endpoint (docs/PANCHAMI.md §9.7)."""
+    return _list_branches_for_item(itm_id, current_user, db)
+
+
+@router.get("/items/{itm_id}/branches")
+async def get_branches_for_item_alias(
+    itm_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Frontend-compatible alias for branch listing (origin/niki-ui api.ts)."""
+    return _list_branches_for_item(itm_id, current_user, db)
+
+
+@router.post("/branches/{brc_id}/confirm")
+async def confirm_branch(
+    brc_id: str,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Confirm branch membership choice; finalize branch and slot when all required confirmations complete."""
+    branch_meta = db.query(Branch).filter(Branch.branch_id == brc_id).first()
+    if not branch_meta:
+        return problem_detail_response(
+            error_type="branch-not-found",
+            title="Not Found",
+            status=404,
+            detail=f"Branch '{brc_id}' not found.",
+            instance=request.url.path,
+            code="ERR_BRANCH_NOT_FOUND",
+        )
+
+    item, itinerary, trip = _get_item_and_trip(db, branch_meta.item_id)
+    verify_trip_member(db, trip.trip_id, current_user.user_id)
+
+    # Consistent lock order: SlotConsensus first, then target Branch, then BranchMembers
+    consensus = (
+        db.query(SlotConsensus)
+        .filter(SlotConsensus.item_id == branch_meta.item_id)
+        .with_for_update()
+        .first()
+    )
+    branch = db.query(Branch).filter(Branch.branch_id == brc_id).with_for_update().first()
+    if not branch:
+        return problem_detail_response(
+            error_type="branch-not-found",
+            title="Not Found",
+            status=404,
+            detail=f"Branch '{brc_id}' not found.",
+            instance=request.url.path,
+            code="ERR_BRANCH_NOT_FOUND",
+        )
+
+    member = (
+        db.query(BranchMember)
+        .filter(
+            BranchMember.branch_id == brc_id,
+            BranchMember.user_id == current_user.user_id,
+        )
+        .with_for_update()
+        .first()
+    )
+    if not member:
+        return problem_detail_response(
+            error_type="branch-member-required",
+            title="Forbidden",
+            status=403,
+            detail=f"User '{current_user.user_id}' is not a member of branch '{brc_id}'.",
+            instance=request.url.path,
+            code="ERR_BRANCH_MEMBER_REQUIRED",
+        )
+
+    if branch.status == "FINALIZED":
+        if member.confirmed:
+            return {
+                "brcId": brc_id,
+                "branchId": brc_id,
+                "itmId": branch.item_id,
+                "status": branch.status,
+                "confirmed": True,
+                "alreadyConfirmed": True,
+                "branchFinalized": False,
+                "slotConfirmed": False,
+                "slotStatus": consensus.slot_status if consensus else None,
+            }
+        return problem_detail_response(
+            error_type="invalid-state-transition",
+            title="Conflict",
+            status=409,
+            detail=f"Branch '{brc_id}' is already finalized.",
+            instance=request.url.path,
+            code="ERR_INVALID_STATE_TRANSITION",
+        )
+
+    if branch.status not in ("OPEN", "active"):
+        return problem_detail_response(
+            error_type="invalid-state-transition",
+            title="Conflict",
+            status=409,
+            detail=f"Branch '{brc_id}' is in ineligible status '{branch.status}'.",
+            instance=request.url.path,
+            code="ERR_INVALID_STATE_TRANSITION",
+        )
+
+    if member.confirmed:
+        return {
+            "brcId": brc_id,
+            "branchId": brc_id,
+            "itmId": branch.item_id,
+            "status": branch.status,
+            "confirmed": True,
+            "alreadyConfirmed": True,
+            "branchFinalized": False,
+            "slotConfirmed": False,
+            "slotStatus": consensus.slot_status if consensus else None,
+        }
+
+    now_utc = datetime.now(timezone.utc)
+    member.confirmed = True
+
+    branch_members = (
+        db.query(BranchMember)
+        .filter(BranchMember.branch_id == brc_id)
+        .with_for_update()
+        .all()
+    )
+    branch_finalized_now = False
+    slot_confirmed_now = False
+
+    if branch_members and all(bool(m.confirmed) for m in branch_members):
+        branch.status = "FINALIZED"
+        branch.updated_at = now_utc
+        branch_finalized_now = True
+
+        top_level_branches = (
+            db.query(Branch)
+            .filter(
+                Branch.item_id == branch.item_id,
+                Branch.parent_branch_id.is_(None),
+            )
+            .with_for_update()
+            .all()
+        )
+        if top_level_branches and all(b.status == "FINALIZED" for b in top_level_branches):
+            if consensus is not None and consensus.slot_status != "CONFIRMED":
+                consensus.slot_status = "CONFIRMED"
+                consensus.updated_at = now_utc
+                slot_confirmed_now = True
+
+    db.commit()
+
+    if branch_finalized_now:
+        try:
+            await ws_manager.broadcast_event(
+                trip.trip_id,
+                "branchConfirmed",
+                {
+                    "brcId": brc_id,
+                    "itmId": branch.item_id,
+                    "usrId": current_user.user_id,
+                    "status": "FINALIZED",
+                },
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to broadcast branchConfirmed for trip '%s' branch '%s': %s",
+                trip.trip_id,
+                brc_id,
+                type(exc).__name__,
+            )
+
+    if slot_confirmed_now:
+        try:
+            await ws_manager.broadcast_event(
+                trip.trip_id,
+                "slotStatusChanged",
+                {
+                    "itmId": branch.item_id,
+                    "slotStatus": "CONFIRMED",
+                },
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to broadcast slotStatusChanged for trip '%s' slot '%s': %s",
+                trip.trip_id,
+                branch.item_id,
+                type(exc).__name__,
+            )
+
+    return {
+        "brcId": brc_id,
+        "branchId": brc_id,
+        "itmId": branch.item_id,
+        "status": branch.status,
+        "confirmed": True,
+        "alreadyConfirmed": False,
+        "branchFinalized": branch_finalized_now,
+        "slotConfirmed": slot_confirmed_now,
+        "slotStatus": consensus.slot_status if consensus else None,
+    }
+
+
+@router.post("/branches/{brc_id}/modify")
+async def modify_branch(
+    brc_id: str,
+    req: BranchModifyRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Record a branch modification note in RevisionHistory for an authorized branch member."""
+    branch = db.query(Branch).filter(Branch.branch_id == brc_id).first()
+    if not branch:
+        return problem_detail_response(
+            error_type="branch-not-found",
+            title="Not Found",
+            status=404,
+            detail=f"Branch '{brc_id}' not found.",
+            instance=request.url.path,
+            code="ERR_BRANCH_NOT_FOUND",
+        )
+
+    item, itinerary, trip = _get_item_and_trip(db, branch.item_id)
+    verify_trip_member(db, trip.trip_id, current_user.user_id)
+
+    member = (
+        db.query(BranchMember)
+        .filter(
+            BranchMember.branch_id == brc_id,
+            BranchMember.user_id == current_user.user_id,
+        )
+        .first()
+    )
+    if not member:
+        return problem_detail_response(
+            error_type="branch-member-required",
+            title="Forbidden",
+            status=403,
+            detail=f"User '{current_user.user_id}' is not a member of branch '{brc_id}'.",
+            instance=request.url.path,
+            code="ERR_BRANCH_MEMBER_REQUIRED",
+        )
+
+    if branch.status == "FINALIZED":
+        return problem_detail_response(
+            error_type="invalid-state-transition",
+            title="Conflict",
+            status=409,
+            detail=f"Branch '{brc_id}' is already finalized and cannot be modified.",
+            instance=request.url.path,
+            code="ERR_INVALID_STATE_TRANSITION",
+        )
+
+    now_utc = datetime.now(timezone.utc)
+    rev_id = generate_id("rev")
+    db.add(
+        RevisionHistory(
+            revision_id=rev_id,
+            item_id=branch.item_id,
+            version_number=itinerary.version,
+            snapshot_data={
+                "snapshot_type": "BRANCH_MODIFICATION_NOTE",
+                "event": "BRANCH_MODIFICATION_REQUESTED",
+                "branch_id": brc_id,
+                "item_id": branch.item_id,
+                "requested_by": current_user.user_id,
+                "comment": req.comment,
+            },
+            created_by=current_user.user_id,
+            created_at=now_utc,
+        )
+    )
+    db.commit()
+
+    return {
+        "status": "MODIFICATION_RECORDED",
+        "brcId": brc_id,
+        "branchId": brc_id,
+        "itmId": branch.item_id,
+        "revisionId": rev_id,
+        "comment": req.comment,
+    }
